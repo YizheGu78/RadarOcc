@@ -27,6 +27,7 @@ from projects.occ_plugin.datasets.builder import build_dataloader
 from mmdet3d.models import build_model
 from mmdet.apis import set_random_seed
 from projects.occ_plugin.occupancy.apis.test import custom_single_gpu_test, custom_multi_gpu_test
+from projects.occ_plugin.utils.metric_util import save_occupancy_histograms
 
 from mmdet.datasets import replace_ImageToTensor
 import time
@@ -258,6 +259,8 @@ def main():
     rank, _ = get_dist_info()
     # if rank == 0 and distributed:
     if rank == 0 :
+        if args.out:
+            mmcv.dump(outputs, args.out)
         
         kwargs = {} if args.eval_options is None else args.eval_options
         kwargs['jsonfile_prefix'] = osp.join('test', args.config.split(
@@ -282,6 +285,8 @@ def main():
                 os.makedirs(osp.dirname(osp.abspath(args.metrics_json)), exist_ok=True)
                 mmcv.dump({k: float(v) if math.isfinite(float(v)) else None
                            for k, v in metrics.items()}, args.metrics_json)
+                save_occupancy_histograms(
+                    osp.splitext(args.metrics_json)[0] + '_confusions.npz', outputs)
 
 if __name__ == '__main__':
     main()

@@ -27,6 +27,7 @@ import pdb
 from fvcore.nn import FlopCountAnalysis, parameter_count_table
 from projects.occ_plugin.utils.formating import cm_to_ious, format_SC_results, format_SSC_results
 from projects.occ_plugin.core import save_occ
+from projects.occ_plugin.utils.metric_util import X_IOU_KEYS
 
 def custom_encode_mask_results(mask_results):
     """Encode bitmap mask to RLE code. Semantic Masks only
@@ -70,6 +71,7 @@ def custom_single_gpu_test(
 
     # The fine branch is optional.
     SSC_metric_fine = None
+    band_metrics = {}
 
     dataset = data_loader.dataset
     prog_bar = mmcv.ProgressBar(len(dataset))
@@ -115,6 +117,10 @@ def custom_single_gpu_test(
                 else:
                     SSC_metric_fine += result['SSC_metric_fine']
 
+            for key in X_IOU_KEYS:
+                if key in result:
+                    band_metrics[key] = band_metrics.get(key, 0) + result[key]
+
         # Print the current cumulative full-range metrics.
         if 'SC_metric' in result:
             mean_ious = cm_to_ious(SC_metric)
@@ -143,6 +149,8 @@ def custom_single_gpu_test(
     if SSC_metric_fine is not None:
         res['SSC_metric_fine'] = [SSC_metric_fine]
 
+    res.update({key: [value] for key, value in band_metrics.items()})
+
     return res
 
 
@@ -165,6 +173,7 @@ def custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=False, sh
     SSC_metric_1 = []
     SSC_metric_2 = []
     SSC_metric_fine = []
+    band_metrics = {}
     dataset = data_loader.dataset
     rank, world_size = get_dist_info()
     if rank == 0:
@@ -198,6 +207,9 @@ def custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=False, sh
                 SSC_metric_2.append(result['SSC_metric_2'])
             if 'SSC_metric_fine' in result.keys():
                 SSC_metric_fine.append(result['SSC_metric_fine'])
+            for key in X_IOU_KEYS:
+                if key in result:
+                    band_metrics[key] = band_metrics.get(key, 0) + result[key]
             batch_size = 1
 
         if rank == 0:
@@ -235,6 +247,10 @@ def custom_multi_gpu_test(model, data_loader, tmpdir=None, gpu_collect=False, sh
         SSC_metric_fine = [sum(SSC_metric_fine)]
         SSC_metric_fine = collect_results_cpu(SSC_metric_fine, len(dataset), tmpdir)
         res['SSC_metric_fine'] = SSC_metric_fine
+
+    for key in X_IOU_KEYS:
+        if key in band_metrics:
+            res[key] = collect_results_cpu([band_metrics[key]], len(dataset), tmpdir)
 
     return res
 

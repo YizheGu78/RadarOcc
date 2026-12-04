@@ -12,6 +12,7 @@ import torch.distributed as dist
 from mmcv.runner import DistEvalHook as BaseDistEvalHook
 from torch.nn.modules.batchnorm import _BatchNorm
 from mmcv.runner import EvalHook as BaseEvalHook
+from projects.occ_plugin.utils.metric_util import save_occupancy_histograms
 
 
 def save_box_z_metrics(runner):
@@ -46,6 +47,8 @@ class OccEvalHook(BaseEvalHook):
         
         runner.log_buffer.output['eval_iter_num'] = len(self.dataloader)
         key_score = self.evaluate(runner, results)
+        save_occupancy_histograms(
+            Path(runner.work_dir)/'eval_confusions'/f'epoch_{runner.epoch+1:03d}.npz', results)
         save_box_z_metrics(runner)
         if self.save_best:
             self._save_ckpt(runner, key_score)
@@ -90,6 +93,8 @@ class OccDistEvalHook(BaseDistEvalHook):
             runner.log_buffer.output['eval_iter_num'] = len(self.dataloader)
             
             key_score = self.evaluate(runner, results)
+            save_occupancy_histograms(
+                Path(runner.work_dir)/'eval_confusions'/f'epoch_{runner.epoch+1:03d}.npz', results)
             save_box_z_metrics(runner)
 
             if self.save_best:

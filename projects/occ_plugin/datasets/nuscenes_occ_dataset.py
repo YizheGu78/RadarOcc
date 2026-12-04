@@ -4,6 +4,7 @@ from mmdet3d.datasets import NuScenesDataset
 import os
 from nuscenes.eval.common.utils import quaternion_yaw, Quaternion
 from projects.occ_plugin.utils.formating import cm_to_ious, format_SC_results, format_SSC_results
+from projects.occ_plugin.utils.metric_util import X_IOU_BANDS, X_IOU_Y_HALF
 
 @DATASETS.register_module()
 class NuscOCCDataset(NuScenesDataset):
@@ -193,6 +194,27 @@ class NuscOCCDataset(NuScenesDataset):
             if logger is not None:
                 logger.info('SSC fine Evaluation')
                 logger.info(res_table)
+        # Optional nested-rectangle shell reports; old result files still work.
+        # Sum confusion counts over the dataset before calculating any IoU.
+        for band, lower, upper in X_IOU_BANDS:
+            for kind in ('SC', 'SSC'):
+                key = f'{kind}_{band}_metric'
+                if key not in results:
+                    continue
+                cm = np.asarray(sum(results[key]))
+                diagonal = np.diag(cm)
+                union = cm.sum(0) + cm.sum(1) - diagonal
+                ious = np.divide(diagonal, union, out=np.full(len(cm), np.nan), where=union != 0)
+                formatter = format_SC_results if kind == 'SC' else format_SSC_results
+                table, values = formatter(ious[1:] if kind == 'SC' else list(ious), return_dic=True)
+                eval_results.update({f'{kind}_{band}_{name}': value for name, value in values.items()})
+                if logger is not None:
+                    y_half = X_IOU_Y_HALF[band]
+                    region = f'R{upper:g}: X=[0,{upper}), Y=[{-y_half},{y_half}), full Z'
+                    if lower:
+                        region += f' minus R{lower:g}: X=[0,{lower}), Y=[{-lower/2},{lower/2})'
+                    logger.info(f'{kind} {band} shell: {region}')
+                    logger.info(table)
         print(eval_results)
             
         return eval_results

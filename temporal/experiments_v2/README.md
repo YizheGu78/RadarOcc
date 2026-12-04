@@ -1,6 +1,53 @@
 # RadarOcc投影修正后：从头训练入口
 
 完整安排表仍在原位置：[EXPERIMENTS.md](EXPERIMENTS.md)。
+
+## 当前评价：原嵌套矩形框差集（2026-12-04）
+
+单帧与全部Small时序方案的训练验证、独立验证共用本规则。
+原`SC/SSC`、`SC1/SSC1`、`SC2/SSC2`累计矩形区域指标继续保留；最佳checkpoint仍按全范围`SSC_mean`选择。
+定义RL：X=[0,L)、Y=[-L/2,L/2)、Z=[-2.6,3)米。
+
+| 新指标前缀 | 区域定义 | 解释 |
+|---|---|---|
+| `SC_near_` / `SSC_near_` | R12.8 | 旧小框，X=[0,12.8)、Y=±6.4m |
+| `SC_mid_` / `SSC_mid_` | R25.6 减去 R12.8 | 中框去掉小框，包含左右侧翼 |
+| `SC_far_` / `SSC_far_` | R51.2 减去 R25.6 | 大框去掉中框，包含左右侧翼 |
+
+三层互不重叠，并恰好覆盖整个矩形输出网格。near与旧12.8m区域完全相同；中/外层不应写成纯X距离12.8～25.6m、25.6～51.2m。
+忽略GT=255；先累计混淆矩阵，再计算IoU。已有累计计数可以精确相减得到三层计数，无需重新推理，更不需要重训；不能对IoU本身相减。
+
+用已完成的七种全量方案计数直接生成新JSON、NPZ和横向表格：
+
+```bash
+source use_radarocc5060.sh
+python tools/temporal/recompute_distance_shells.py --dry-run
+python tools/temporal/recompute_distance_shells.py
+```
+
+输入默认`outputs/geometry_v2/projection_fixed_20261112/full_distance_bands_legacy_y/`，
+新结果保存于`outputs/geometry_v2/projection_fixed_20261112/full_distance_shells/`。
+`protocol.json`记录区域定义和输入文件SHA256；NPZ的`band_protocol`为`nested_roi_shells_v1`。
+若今后需要重新验证最佳权重，旧入口`bash tools/temporal/eval_full_distance_bands_legacy_y.sh`也已同步改为框差集，输出到新目录。
+
+历史结果均保留，不与当前规则混用：
+- `full_distance_bands/`：纯X分段，三段Y统一±25.6m。
+- `full_distance_bands_legacy_y/`：纯X分段，三段Y分别±6.4/±12.8/±25.6m。
+- `full_distance_shells/`：当前规则，原嵌套矩形框差集，三层并集为整个大框。
+
+每段输出`SC_<段>_non-empty`和`SSC_<段>_free/Background/Foreground/mean`。
+其中`mean`仍为Background和Foreground的IoU均值，不含free；类别并集为零时为NaN，独立验证JSON导出为null。
+训练验证日志保留全部新指标，并在`work_dir/eval_confusions/epoch_XXX.npz`保存累计混淆矩阵。
+`tools/test.py --metrics-json path.json`同时保存`path_confusions.npz`；`--out path.pkl`保存原始评估结果。
+新的混淆矩阵文件还包含`SSC_y_profile_metric`，形状为`[3个X段, Y列数, GT类别, 预测类别]`，
+保留完整Y方向的有效GT统计，不受分段Y门限裁剪。它可用于精确统计GT/预测占用边界、重新计算任意Y裁剪下的指标，避免再次推理。
+Small主干、KNN、LearnedKNN、RA-ADTA、无对齐、CenterFormer、RODNet各修正方式及框选Z融合均共用这条评估链。
+
+已经结束的实验日志不会自动补齐。若已有三个累计区域的混淆矩阵，可直接离线重算；仅有IoU日志时才需对原最佳权重重新验证，不需重新训练。
+已运行中的Python进程不会自动加载本次源码修改；之后新启动的训练／验证进程才会包含新统计。
+
+## 其他实验说明
+
 它保留原V00～V11、P01～P07、T00～T14编号，新增V12/V13/V14公共检查与T15无对齐memory对照。
 每项写明目的、操作、前置、与谁比较、GT用途、结果位置，以及训练/验证/恢复命令。
 

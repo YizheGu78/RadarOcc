@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from temporal import build_temporal_plugin
 from temporal.adapters import P1TopKAdapter
+from projects.occ_plugin.utils.metric_util import forward_band_histograms
 
 
 import numpy as np
@@ -942,6 +943,14 @@ class RadarOcc_small(BEVDepth):
             'pred_c': pred_c,
             'pred_f': pred_f,
         }
+
+        # Additional reporting only: preserve the original nested-ROI metrics
+        # and checkpoint selection. All Small temporal subclasses inherit this.
+        if self.empty_idx != 0:
+            raise ValueError('Forward-band metrics expect empty_idx=0')
+        test_output.update(forward_band_histograms(
+            pred_c[0].argmax(dim=0).detach().cpu().numpy(),
+            target_voxels[0].detach().cpu().numpy()))
 
         if SSC_metric_fine is not None:
             test_output['SSC_metric_fine'] = SSC_metric_fine

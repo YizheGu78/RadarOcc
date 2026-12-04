@@ -4,6 +4,86 @@
 
 import numpy as np
 
+# Nominal hierarchy boundaries; each metric is an outer rectangle minus the
+# previous rectangle. The same X intervals index the optional full-Y profiles.
+X_IOU_BANDS = (('near', 0., 12.8), ('mid', 12.8, 25.6), ('far', 25.6, 51.2))
+X_IOU_Y_HALF = dict(near=6.4, mid=12.8, far=25.6)
+X_IOU_PROTOCOL = 'nested_roi_shells_v1'
+X_IOU_KEYS = tuple(f'{kind}_{band}_metric'
+                   for band, _, _ in X_IOU_BANDS for kind in ('SC', 'SSC')) + ('SSC_y_profile_metric',)
+
+
+def forward_band_histograms(pred, gt, pc_range=(0., -25.6, -2.6, 51.2, 25.6, 3.)):
+    """Count [GT,prediction] confusions, not per-frame averaged IoUs.
+
+    Inputs are dense [X,Y,Z] class IDs (0=free, 1=background, 2=foreground).
+    Ignore GT=255. near=R12.8, mid=R25.6 minus R12.8, far=R51.2 minus R25.6,
+    where RL has X=[0,L), Y=[-L/2,L/2), and full Z. These three shells
+    partition the full output grid, including near/mid lateral wings.
+    """
+    pred, gt = np.asarray(pred), np.asarray(gt)
+    if pred.ndim != 3 or pred.shape != gt.shape:
+        raise ValueError('Expected equally shaped dense [X,Y,Z] labels')
+    if len(pc_range) != 6 or not np.allclose(pc_range, (0., -25.6, -2.6, 51.2, 25.6, 3.)):
+        raise ValueError('Forward bands require the K-Radar 51.2m occupancy grid')
+    valid = gt != 255
+    if not np.isin(gt[valid], (0, 1, 2)).all() or not np.isin(pred[valid], (0, 1, 2)).all():
+        raise ValueError('Expected free/background/foreground labels')
+    x = pc_range[0] + (np.arange(gt.shape[0]) + .5) * (pc_range[3]-pc_range[0])/gt.shape[0]
+    y = pc_range[1] + (np.arange(gt.shape[1]) + .5) * (pc_range[4]-pc_range[1])/gt.shape[1]
+    result = {}
+    # Full-Y per-column confusion counts retain enough information to audit
+    # GT + predicted occupancy extents and recompute arbitrary lateral crops.
+    y_indices = np.broadcast_to(np.arange(gt.shape[1])[None, :, None], gt.shape)
+    y_profiles = []
+    previous_roi = np.zeros(gt.shape[:2], dtype=bool)
+    for band, lower, upper in X_IOU_BANDS:
+        full_mask = valid & ((x >= lower) & (x < upper))[:, None, None]
+        profile_ids = (9*y_indices[full_mask] + 3*gt[full_mask].astype(np.int64)
+                       + pred[full_mask].astype(np.int64))
+        y_profiles.append(np.bincount(profile_ids, minlength=9*gt.shape[1]).reshape(gt.shape[1], 3, 3))
+        y_half = X_IOU_Y_HALF[band]
+        roi = (((x >= 0) & (x < upper))[:, None]
+               & ((y >= -y_half) & (y < y_half))[None, :])
+        mask = valid & (roi & ~previous_roi)[:, :, None]
+        previous_roi = roi
+        p, g = pred[mask].astype(np.int64), gt[mask].astype(np.int64)
+        result[f'SSC_{band}_metric'] = np.bincount(3*g+p, minlength=9).reshape(3, 3)
+        result[f'SC_{band}_metric'] = np.bincount(
+            2*(g != 0).astype(np.int64)+(p != 0), minlength=4).reshape(2, 2)
+    result['SSC_y_profile_metric'] = np.stack(y_profiles)
+    return result
+
+
+def nested_roi_shell_histograms(cumulative):
+    """Recover exact shell counts from saved nested-ROI confusions, not IoUs."""
+    result = {}
+    for kind, size in (('SC', 2), ('SSC', 3)):
+        nested = [np.asarray(cumulative[key]) for key in
+                  (f'{kind}_metric_2', f'{kind}_metric_1', f'{kind}_metric')]
+        for matrix in nested:
+            if (matrix.shape != (size, size) or not np.isfinite(matrix).all()
+                    or (matrix < 0).any() or not np.equal(matrix, np.floor(matrix)).all()):
+                raise ValueError(f'Invalid {kind} cumulative confusion counts')
+        small, medium, full = [matrix.astype(np.int64) for matrix in nested]
+        for band, counts in zip(('near', 'mid', 'far'), (small, medium-small, full-medium)):
+            if (counts < 0).any():
+                raise ValueError(f'{kind} rectangles are not nested or use different sample sets')
+            result[f'{kind}_{band}_metric'] = counts
+    return result
+
+
+def save_occupancy_histograms(path, results):
+    """Keep exact dataset counts so later reports do not require inference."""
+    from pathlib import Path
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    counts = {key: np.asarray(sum(value)) for key, value in results.items()
+              if key.startswith(('SC', 'SSC')) and 'metric' in key}
+    if any(key in counts for key in X_IOU_KEYS):
+        counts['band_protocol'] = np.asarray(X_IOU_PROTOCOL)
+    np.savez_compressed(path, **counts)
+
 def fast_hist(pred, label, n):
     k = (label >= 0) & (label < n)
     bin_count = np.bincount(
