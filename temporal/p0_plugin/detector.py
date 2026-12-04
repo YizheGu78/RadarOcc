@@ -5,6 +5,7 @@ from projects.occ_plugin.occupancy.detectors.radarocc_self_small import RadarOcc
 from temporal.adapters import P1TopKAdapter
 from temporal.centerformer.fusion import CenterFormerP0
 from temporal.rodnet.fusion import RODNetP0
+from temporal.moe import CenterFormerRAADTAMoE
 
 
 @DETECTORS.register_module()
@@ -15,7 +16,8 @@ class RadarOccP0Temporal(RadarOcc_small):
         super().__init__(temporal_cfg=None, **kwargs)
         cfg = dict(p0_temporal_cfg)
         method = cfg.pop('method')
-        choices = {'centerformer': CenterFormerP0, 'rodnet_tdc': RODNetP0}
+        choices = {'centerformer': CenterFormerP0, 'rodnet_tdc': RODNetP0,
+                   'centerformer_ra_adta_moe': CenterFormerRAADTAMoE}
         if method not in choices:
             raise ValueError('Unknown P0 temporal method: '+str(method))
         self.temporal_plugin = choices[method](**cfg)

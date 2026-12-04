@@ -49,6 +49,7 @@ Small主干、KNN、LearnedKNN、RA-ADTA、无对齐、CenterFormer、RODNet各�
 ## 其他实验说明
 
 它保留原V00～V11、P01～P07、T00～T14编号，新增V12/V13/V14公共检查与T15无对齐memory对照。
+新增T16双时序专家MoE，详细命令见下节；它直接调用现有CenterFormer与RA-ADTA，共享后续主干。
 每项写明目的、操作、前置、与谁比较、GT用途、结果位置，以及训练/验证/恢复命令。
 
 所有模型训练结束后，运行 `bash tools/temporal/run_all_fusion_ablation.sh`，
@@ -64,6 +65,107 @@ T14旁路仍保留近场power屏蔽；所有方案严格加载全部权重，从
 本轮沿用之前的**20%连续窗口、15 epochs、seed42、AdamW 3e-4、scratch**协议。
 “从头”表示不加载旧occupancy权重，不表示改成完整训练集。
 新单帧RadarOcc是T00，其余T模型均使用同一个修正后的Small主干；所有T模型都需要重训。
+
+## T16：CenterFormer＋RA-ADTA共享主干MoE
+
+目的：比较两个时序专家是否互补，以及学习门控是否比固定等权融合有效。
+配置：[centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py)；实现：[moe/](../moe/)。
+新模块调用原`CenterFormerP0`和`TemporalPlugin(mode='ra_adta')`，不重写两者的搜索、对齐或注意力。
+两分支处理同一批当前/历史Top-K token，位于Range Attention之前；门控按当前token融合连续描述符通道，离散索引通道保持当前值。
+后续Range Attention、稀疏主干与occupancy头各只有一套，不运行两套完整RadarOcc。
+
+默认`routing='soft'`，门控初始等权；两个专家保持原来的零初始化修正，初始输出等于当前描述符。
+默认训练两个专家、门控和共享主干；`load_from=None`、`resume_from=None`，不会隐式加载已训练的T10/T12权重。
+这使网络能够学习不同token的专家贡献，实际精度和边界连续性须通过实验检验，不能保证自动消除断裂或闪烁。
+默认两分支都会执行，计算成本应实测，不能据MoE名称宣称降低计算量。
+
+先做本方法整网单批次检查，再启动默认20%训练（15 epochs、seed42），验证和恢复使用同一配置：
+
+```bash
+source use_radarocc5060.sh
+python tools/temporal/run_geometry_v2.py run T16 --smoke
+python tools/temporal/run_geometry_v2.py run T16
+python tools/temporal/run_geometry_v2.py val T16 \
+  --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/best_SSC_mean_epoch_N.pth
+python tools/temporal/run_geometry_v2.py resume T16 \
+  --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/latest.pth
+```
+
+`N`换成真实best文件名。T16的smoke选第10个train/val样本，覆盖有效历史融合；不做长期训练或保存模型，默认训练目录与T10/T12隔离。
+各命令只执行指定操作，不自动运行公共前置检查。与现有T10/T12比较时需保持相同数据、训练轮次和初始化协议。
+
+全量训练6个epoch（完整train、完整val；验证入口test也指向同一完整val，不使用官方test调参）：
+
+```bash
+bash tools/dist_train.sh \
+  temporal/experiments_v2/configs/centerformer_ra_adta_moe.py 1 \
+  --seed 42 \
+  --work-dir work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe_full_6ep \
+  --cfg-options \
+  data.train.ann_file=data/annotations/kradar_dict_train_official_temporal_doppler8.pkl \
+  data.val.ann_file=data/annotations/kradar_dict_val_official_temporal_doppler8.pkl \
+  data.test.ann_file=data/annotations/kradar_dict_val_official_temporal_doppler8.pkl \
+  runner.max_epochs=6
+```
+
+恢复全量训练时重复该命令并增加`--resume-from <该全量目录>/latest.pth`，保留所有全量覆盖项。
+完整验证使用训练目录保存的实际配置，避免退回20%标注：
+
+```bash
+bash tools/dist_test.sh \
+  work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe_full_6ep/centerformer_ra_adta_moe.py \
+  work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe_full_6ep/best_SSC_mean_epoch_N.pth \
+  1 --eval ssc
+```
+
+固定等权消融不需要新增配置文件；在相同训练命令中增加下面覆盖项，并使用独立目录：
+
+```bash
+bash tools/dist_train.sh \
+  temporal/experiments_v2/configs/centerformer_ra_adta_moe.py 1 \
+  --seed 42 \
+  --work-dir work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe_mean \
+  --cfg-options model.p0_temporal_cfg.routing=mean
+```
+
+该示例是默认20%/15epoch；全量mean实验沿用全量命令的所有标注与6epoch覆盖项，再增加`model.p0_temporal_cfg.routing=mean`并改目录。
+`routing=centerformer`和`routing=ra_adta`可用于分支对照；在已训练MoE权重上切换路由，只能解释该权重的分支贡献，不能当作独立训练的T10/T12。
+评价继续沿用原累计区域和当前嵌套框差集指标，以全范围`SSC_mean`选best。
+
+### MoE推理：连续10帧专家权重分布
+
+训练完成后，用该MoE的best checkpoint运行整网推理，并捕获真实的逐Token门控权重。
+脚本从checkpoint保存的配置构建模型，严格加载全部权重；只开启`record_routing`记录，
+不改变门控温度、专家参数或预测计算。当前没有MoE训练权重时，不能用独立T10/T12或随机权重代替。
+
+```bash
+source use_radarocc5060.sh
+python tools/temporal_vis/visualize_moe_routing.py \
+  --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe_full_6ep/best_SSC_mean_epoch_N.pth \
+  --scene 3 --start-order 428 --num-frames 10 \
+  --output-dir outputs/geometry_v2/projection_fixed_20261112/moe_routing_scene3_orders428_437
+```
+
+`N`替换为实际最佳epoch；也可指定20%训练得到的MoE权重。默认使用完整test标注恢复真实历史输入。
+场景3这10帧仅用于解释推理行为，不用于选择门控参数或best权重。
+第428帧对应此前指定的`cam-front_01286.png`；相机仍采用既有整场景自然排序帧序配对，并核对帧数和token。
+
+打开输出目录的`index.html`可逐帧切换或播放；`routing.gif`为动画。
+每帧`panel.png`包含RGB参考、Occupancy预测BEV、CenterFormer权重、RA-ADTA权重。
+两个权重图和全部帧始终采用同一0～1色标，视野覆盖本序列全部当前Token；红虚框表示Occupancy输出ROI。
+门控作用于Range Attention之前的当前雷达Token，不能解释为最终Occupancy体素或RGB像素的专家贡献。
+绘图按默认0.8米XY网格，对同一格内所有高度Token的权重取平均，空网格留白；不插值补全空白，不进行图像像素投影。
+这不会改变推理，且保留全部逐Token原值在`frames/<order>/routing.npz`的`xyz`、`weights[:,0:2]`中。
+同一NPZ还保存`prediction_xyz`；`summary.csv`记录逐帧平均权重、标准差与熵，`manifest.json`记录checkpoint/hash、帧对应、历史有效性和源码。
+缺少有效历史时专家回退当前值，门控权重本身不代表历史产生了实际修正。
+
+已有推理产物后，可只改变展示网格或播放速度重画，不重新推理：
+
+```bash
+python tools/temporal_vis/visualize_moe_routing.py --render-only \
+  --cell-size 0.4 --fps 2 \
+  --output-dir outputs/geometry_v2/projection_fixed_20261112/moe_routing_scene3_orders428_437
+```
 
 ## 源码和本轮目录
 

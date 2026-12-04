@@ -318,7 +318,7 @@ class ModelIntegrityTests(unittest.TestCase):
             batchnorm_buffers_match_plain_after_backward=True,
             use_reentrant=checkpointed.checkpoint_use_reentrant)
 
-    def test_all_sixteen_resolved_model_constructors_and_initialization(self):
+    def test_all_resolved_model_constructors_and_initialization(self):
         from temporal.experiments_v2.registry import experiments
         checked=[]
         with tempfile.TemporaryDirectory() as folder:
@@ -338,6 +338,19 @@ class ModelIntegrityTests(unittest.TestCase):
                         'projects.occ_plugin.occupancy.dense_heads.occ_head_fp16')
                     self.assertFalse(model.pts_bbox_head.fp16)
                     self.assertEqual(model.pts_bbox_head.out_channel,3)
+                    if identifier == 'T16':
+                        from temporal.moe import CenterFormerRAADTAMoE
+                        self.assertIsInstance(model.temporal_plugin, CenterFormerRAADTAMoE)
+                        plugin = model.temporal_plugin
+                        for head in (plugin.centerformer.output, plugin.ra_adta.fusion.output,
+                                     plugin.gate[-1]):
+                            self.assertEqual(int(torch.count_nonzero(head.weight)), 0)
+                            self.assertEqual(int(torch.count_nonzero(head.bias)), 0)
+                        # Experts contain temporal operations only, not copies
+                        # of the shared Range Attention/occupancy backbone.
+                        for name in ('pts_middle_encoder', 'occ_encoder_backbone', 'pts_bbox_head'):
+                            self.assertFalse(any(hasattr(child, name)
+                                                 for child in plugin.modules()))
                     for module in model.modules():
                         if isinstance(module,DeformSelfAttention3DCustom) or module.__class__.__name__=='DeformCrossAttention3DCustom':
                             self.assertEqual(int(torch.count_nonzero(module.sampling_offsets.weight)),0)
@@ -347,7 +360,7 @@ class ModelIntegrityTests(unittest.TestCase):
                         temporary_synthetic_ranker=substituted))
                     del model
                     gc.collect()
-        self.assertEqual(len(checked),16)
+        self.assertEqual(len(checked),17)
         PROBES['model_constructors']=checked
 
     def test_mask37_then_actual_range_attention(self):

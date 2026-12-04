@@ -29,6 +29,7 @@
 | T10 CenterFormer | [centerformer.py](configs/centerformer.py) | [centerformer/](../centerformer/) |
 | T11 RODNet TDC | [rodnet_tdc.py](configs/rodnet_tdc.py) | [rodnet/](../rodnet/) |
 | T12/T13 RA-ADTA | [ra_adta.py](configs/ra_adta.py)、[ra_adta_radius.py](configs/ra_adta_radius.py) | [ra_adta.py](../fusion/ra_adta.py) |
+| T16 CenterFormer＋RA-ADTA MoE | [centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py) | [moe/](../moe/)调用原CenterFormer和RA-ADTA |
 | T14近场屏蔽、T15无对齐memory | [knn_mask37.py](configs/knn_mask37.py)、[unaligned_memory.py](configs/unaligned_memory.py) | power_mask与[unaligned_memory.py](../fusion/unaligned_memory.py) |
 
 ## 先做哪些：建议按阶段执行
@@ -87,6 +88,7 @@ power配对自2026-11-16使用用户固定的C门限（Y=2/2/1.5m，中心距离
 | T07/T10/T11/T12 ↔ T00/T01/T03 | 各时序方案在相同主干与训练协议下的总体效果 |
 | T12 ↔ T13；T01 ↔ T14 | RA-ADTA搜索方式、近场power屏蔽各自有什么作用？ |
 | T15 ↔ T00，再与T01对照 | 不显式自车对齐的历史memory能否提供收益？结构不同，不能只归因于对齐 |
+| T16 ↔ T10/T12；T16 soft ↔ mean | 双时序专家是否互补？学习门控是否比固定等权融合更有效？ |
 
 主要记录同一验证集的SSC_mean/SSC_Foreground/SC与SSC1/SSC2；同时记录耗时、显存和ranker额外预训练成本。单批次smoke的时间/显存不是完整训练基准。
 每项均按验证SSC_mean选best，验证命令仍评估同一val20。最终测试或全量数据实验另行固定协议；不要把当前验证成绩当作独立最终测试成绩。
@@ -133,6 +135,7 @@ power配对自2026-11-16使用用户固定的C门限（Y=2/2/1.5m，中心距离
 | T13 | RA-ADTA radius-anchor消融（可选） | 单独检验RA-ADTA的候选搜索方式，判断原各向异性KNN设置是否限制了采样效果。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T13` |
 | T14 | KNN近场power屏蔽消融（可选） | 检查近车区域强回波是否干扰普通KNN融合，屏蔽它们能否改善occupancy。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T14` |
 | T15 | 无显式自车对齐的历史memory对照（可选） | 补回之前无显式自车对齐的历史memory方案，检验历史描述符本身是否能提供收益。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T15` |
+| T16 | CenterFormer＋RA-ADTA共享主干MoE | 学习每个当前token的专家权重，比较双时序分支与单专家、固定等权融合的精度和成本。 | 新方案，从头联合训练；不自动加载旧权重 | V13, V00, V07 | `python tools/temporal/run_geometry_v2.py run T16` |
 
 ## 训练、检查和看结果的通用用法
 
@@ -1478,4 +1481,28 @@ python tools/temporal/run_geometry_v2.py run T15 --smoke
 python tools/temporal/run_geometry_v2.py val T15 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/unaligned_memory/best_SSC_mean_epoch_N.pth
 python tools/temporal/run_geometry_v2.py resume T15 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/unaligned_memory/latest.pth
 ```
+
+### T16 CenterFormer＋RA-ADTA共享主干MoE
+
+**目的：** 在同一批当前token上学习两个已有时序专家的贡献，检验它们是否互补；不再按固定近中远区域选择最终预测。
+
+**具体做什么：** 新MoE调用原`CenterFormerP0`和`TemporalPlugin(mode='ra_adta')`，只新增门控与融合。
+两个分支在Top-K之后、Range Attention之前输出同形状描述符；逐token融合连续通道，保留离散索引通道。
+后续Range Attention、主干和occupancy头共享一套。默认soft路由初始等权、专家修正初始为零，从头联合训练，不隐式加载T10/T12权重。
+
+**对比谁：** T10、T12及`routing=mean`固定等权对照；使用相同数据、训练轮次与初始化。
+门控学习并不自动保证更高精度或空间/时间连续性，需检查实际指标、门控分布、边界样例、耗时和显存。
+
+**数据与结果：** 默认20%连续窗口、15epochs、seed42；GT只用于occupancy监督，不作为路由输入。
+日志与best在`work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/`，smoke报告在`outputs/geometry_v2/projection_fixed_20261112/model_smoke/T16.json`。
+
+```bash
+python tools/temporal/run_geometry_v2.py run T16 --smoke
+python tools/temporal/run_geometry_v2.py run T16
+python tools/temporal/run_geometry_v2.py val T16 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/best_SSC_mean_epoch_N.pth
+python tools/temporal/run_geometry_v2.py resume T16 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/latest.pth
+```
+
+全量6epochs训练、对应验证与固定等权消融的完整命令见[README的T16章节](README.md#t16centerformerra-adta共享主干moe)。
+配置：[centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py)；模块：[moe/](../moe/)。
 

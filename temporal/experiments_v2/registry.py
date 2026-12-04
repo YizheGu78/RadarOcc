@@ -140,7 +140,8 @@ def experiments():
               ('T12', 'ra_adta', 'RA-ADTA各向异性KNN（原配置）', ['V00'], []),
               ('T13', 'ra_adta_radius', 'RA-ADTA radius-anchor消融（可选）', ['V00'], []),
               ('T14', 'knn_mask37', 'KNN近场power屏蔽消融（可选）', ['V00'], []),
-              ('T15', 'unaligned_memory', '无显式自车对齐的历史memory对照（可选）', ['V00'], [])]
+              ('T15', 'unaligned_memory', '无显式自车对齐的历史memory对照（可选）', ['V00'], []),
+              ('T16', 'centerformer_ra_adta_moe', 'CenterFormer＋RA-ADTA共享主干软门控MoE', ['V00', 'V07'], [])]
     for identifier, name, title, dependencies, required in train:
         config = f'temporal/experiments_v2/configs/{name}.py'
         rows.append(dict(id=identifier, title=title, kind='occupancy-training', method=name,
@@ -148,7 +149,8 @@ def experiments():
             depends=list(dict.fromkeys(['V13', *dependencies])), required=required,
             note='修正主干；20%窗口；15 epochs；seed42；scratch；新目录',
             work_dir=WORK+'/'+name+(BOX_RUN_SUFFIX if name.startswith('box_z') else ''),
-            smoke_command=python('tools/temporal/run_geometry_v2.py', 'model-smoke', identifier)))
+            smoke_command=python('tools/temporal/run_geometry_v2.py', 'model-smoke', identifier,
+                                 *(['--index', '10'] if identifier == 'T16' else []))))
     for row in rows:
         row.update(EXPERIMENT_DETAILS[row['id']])
         row['series'] = SERIES
@@ -414,6 +416,12 @@ EXPERIMENT_DETAILS = {
         'work_dirs/geometry_v2/unaligned_memory/；和T00比较历史特征的净收益，和T01/T03比较精度及计算开销。',
         '这是不同结构的时序对照；与KNN的差异不能全部归因于是否做自车对齐。',
         '可选：补回已有无对齐方案', '使用occupancy标签；memory选择不使用GT。'),
+    'T16': details(
+        '检验CenterFormer与RA-ADTA两个已有时序模块的互补性，学习每个当前token应采用的专家权重，而非按近中远硬拼接预测。',
+        '在Top-K之后、Range Attention之前调用原CenterFormerP0与TemporalPlugin(mode=ra_adta)；两分支使用同一批当前token和历史输入，门控融合连续描述符通道，保留离散索引通道，随后只执行一套共享Range Attention、主干和occupancy头。默认soft门控，初始专家各0.5且原零初始化修正保持恒等；scratch联合训练，不隐式加载旧专家或主干权重。',
+        'work_dirs/geometry_v2/centerformer_ra_adta_moe/；验证SSC_mean、SC、Foreground及near/mid/far；记录门控分布、实际时间与显存。可配置record_routing供分析，完整整网接线看model_smoke/T16.json。',
+        '与T10/T12及routing=mean对照，隔离学习门控的作用；routing=centerformer/ra_adta用于同一MoE权重的分支旁路诊断，不等同于单独训练的T10/T12。性能与空间/跨帧连续性均须另行验证。',
+        '新增主训练：双时序专家MoE', '门控、两个时序专家及共享主干使用occupancy训练标签；路由不读取GT，不按验证集最优区域硬分配。'),
 }
 
 COMPARISONS = {
@@ -433,4 +441,5 @@ COMPARISONS = {
     'T13': 'T13 vs T12：仅替换RA-ADTA搜索方式',
     'T14': 'T14 vs T01：近场power屏蔽；不是新增独立主方法',
     'T15': 'T15 vs T00：无显式对齐的历史memory；与KNN比较时同时存在结构差异',
+    'T16': 'T16 vs T10/T12：共享主干的双时序专家；soft vs mean：学习门控相对固定等权融合的增益',
 }

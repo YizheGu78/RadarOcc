@@ -145,7 +145,7 @@ class PhysicalCoordinateTests(unittest.TestCase):
     def test_fixed_registry_dependencies_and_smoke_commands(self):
         from temporal.experiments_v2.registry import experiments, WORK
         registry = experiments()
-        self.assertEqual(len([r for r in registry.values() if r['kind']=='occupancy-training']), 16)
+        self.assertEqual(len([r for r in registry.values() if r['kind']=='occupancy-training']), 17)
         def visit(identifier, stack):
             self.assertNotIn(identifier, stack, 'Dependency cycle')
             for dependency in registry[identifier]['depends']:
@@ -156,7 +156,7 @@ class PhysicalCoordinateTests(unittest.TestCase):
             if spec['kind']=='occupancy-training':
                 self.assertIn('V13', spec['depends'])
                 self.assertIn('model-smoke', spec['smoke_command'])
-                self.assertEqual(spec['smoke_command'][-1], identifier)
+                self.assertEqual(spec['smoke_command'][spec['smoke_command'].index('model-smoke')+1], identifier)
                 self.assertNotEqual(spec['work_dir'], 'work_dirs/geometry_v2/'+spec['method'])
         self.assertIn(WORK+'/ranker', registry['P03']['command'])
 
@@ -434,8 +434,8 @@ class FusionBatchEvaluationTests(unittest.TestCase):
                 self.assertFalse(cfg.data.val.current_only)
                 self.assertTrue(signature['mode'] or signature['box'] or signature['port'] or signature['unaligned'])
             signatures.append(json.dumps(signature, sort_keys=True))
-        self.assertEqual(len(signatures), 16)
-        self.assertEqual(len(set(signatures)), 16)
+        self.assertEqual(len(signatures), 17)
+        self.assertEqual(len(set(signatures)), 17)
 
     def test_plain_and_imported_plugin_bypass_keeps_weights_and_restores_on_error(self):
         from types import SimpleNamespace
