@@ -30,6 +30,36 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def load_checkpoint_weights(model, state):
+    """Strictly load weights, accepting only verified old interpolation tables.
+
+    Earlier checkpoints serialized these three unused fixed tables. The current
+    detector keeps them as nonpersistent buffers. Never use strict=False: a
+    missing expert/router weight or any unrelated unexpected key must fail.
+    """
+    import torch
+
+    normalized = copy.copy(state)
+    if hasattr(state, '_metadata'):
+        normalized._metadata = copy.deepcopy(state._metadata)
+    torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(normalized, 'module.')
+    expected = model.state_dict()
+    validated = []
+    for key in ('azimuth_indices', 'elevation_indices', 'range_indices'):
+        if key in normalized and key not in expected:
+            try:
+                current = model.get_buffer(key)
+                torch.testing.assert_close(normalized[key].detach().cpu(), current.detach().cpu(),
+                                           rtol=0, atol=0)
+            except (AssertionError, AttributeError, TypeError) as error:
+                raise RuntimeError(f'Checkpoint fixed interpolation table {key} differs '
+                                   'from the current detector; refusing to discard it') from error
+            normalized.pop(key)
+            validated.append(key)
+    model.load_state_dict(normalized, strict=True)
+    return validated
+
+
 def validate_tokens(xyz, weights):
     xyz, weights = np.asarray(xyz), np.asarray(weights)
     if (xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz)
@@ -140,8 +170,7 @@ def infer(args):
     if not isinstance(model.temporal_plugin, CenterFormerRAADTAMoE):
         raise TypeError('Expected the shared-backbone MoE temporal plugin')
     state = payload['state_dict']
-    torch.nn.modules.utils.consume_prefix_in_state_dict_if_present(state, 'module.')
-    model.load_state_dict(state, strict=True)
+    legacy_constants = load_checkpoint_weights(model, state)
     model.CLASSES = dataset.CLASSES
     torch.cuda.set_device(0)
     torch.set_num_threads(4)
@@ -167,6 +196,7 @@ def infer(args):
                     training_annotation=training_annotation, annotation=str(args.ann_file.resolve()),
                     annotation_sha256=sha256(args.ann_file), pc_range=pc_range,
                     routing='soft', eval_mode=True, optimizer_steps=0,
+                    validated_nonpersistent_constants=legacy_constants,
                     weight_definition='per-current-token gate, ordered [CenterFormer, RA-ADTA]',
                     camera_pairing='natural-sorted full-scene ordinal; count and token verified; no pixel projection',
                     frames=[], source_sha256={str(path.relative_to(ROOT)): sha256(path) for path in

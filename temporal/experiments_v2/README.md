@@ -137,6 +137,7 @@ bash tools/dist_train.sh \
 训练完成后，用该MoE的best checkpoint运行整网推理，并捕获真实的逐Token门控权重。
 脚本从checkpoint保存的配置构建模型，严格加载全部权重；只开启`record_routing`记录，
 不改变门控温度、专家参数或预测计算。当前没有MoE训练权重时，不能用独立T10/T12或随机权重代替。
+旧checkpoint若额外保存`azimuth_indices`、`elevation_indices`、`range_indices`，脚本先核对它们与当前固定buffer的值完全一致，再移除这些冗余键；其余状态仍严格加载，不使用`strict=False`忽略学习参数错误。
 
 ```bash
 source use_radarocc5060.sh

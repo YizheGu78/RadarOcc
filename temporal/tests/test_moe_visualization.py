@@ -8,10 +8,55 @@ import numpy as np
 from PIL import Image
 
 from tools.temporal_vis.visualize_moe_routing import (
-    rasterize_weights, render, sequence_indices, validate_tokens)
+    load_checkpoint_weights, rasterize_weights, render, sequence_indices, validate_tokens)
 
 
 class MoERoutingVisualizationTest(unittest.TestCase):
+    @staticmethod
+    def checkpoint_fixture():
+        import torch
+        model = torch.nn.Linear(2, 2)
+        state = model.state_dict()
+        for i, key in enumerate(('azimuth_indices', 'elevation_indices', 'range_indices')):
+            value = torch.arange(6, dtype=torch.float32).reshape(2, 3) + i
+            model.register_buffer(key, value, persistent=False)
+            state[key] = value.clone()
+        return model, state
+
+    def test_checkpoint_accepts_only_identical_legacy_tables_and_preserves_input(self):
+        import torch
+        model, state = self.checkpoint_fixture()
+        prefixed = {'module.'+key: value.clone() for key, value in state.items()}
+        original_keys = set(prefixed)
+        expected_weight = state['weight'].clone()
+        with torch.no_grad():
+            model.weight.zero_()
+        verified = load_checkpoint_weights(model, prefixed)
+        self.assertEqual(verified, ['azimuth_indices', 'elevation_indices', 'range_indices'])
+        self.assertEqual(set(prefixed), original_keys)
+        torch.testing.assert_close(model.weight, expected_weight)
+        self.assertEqual(load_checkpoint_weights(model, model.state_dict()), [])
+
+    def test_checkpoint_rejects_mismatched_interpolation_table(self):
+        model, state = self.checkpoint_fixture()
+        state['range_indices'][0, 0] += .01
+        with self.assertRaisesRegex(RuntimeError, 'range_indices differs'):
+            load_checkpoint_weights(model, state)
+
+    def test_checkpoint_keeps_strict_checks_for_learned_parameters_and_extra_keys(self):
+        import torch
+        model, state = self.checkpoint_fixture()
+        missing = dict(state)
+        missing.pop('weight')
+        with self.assertRaisesRegex(RuntimeError, 'Missing key'):
+            load_checkpoint_weights(model, missing)
+        extra = dict(state, unrelated_weight=torch.ones(1))
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected key'):
+            load_checkpoint_weights(model, extra)
+        wrong_shape = dict(state, weight=torch.ones(3, 3))
+        with self.assertRaisesRegex(RuntimeError, 'size mismatch'):
+            load_checkpoint_weights(model, wrong_shape)
+
     def test_grid_means_all_heights_and_leaves_unobserved_cells_empty(self):
         xyz = np.array([[.2, .2, -2.], [.7, .8, 8.], [1.5, .2, 0.]])
         weights = np.array([[.2, .8], [.8, .2], [.9, .1]])
