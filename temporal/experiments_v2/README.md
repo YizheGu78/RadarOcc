@@ -168,6 +168,14 @@ python tools/temporal_vis/visualize_moe_routing.py --render-only \
   --output-dir outputs/geometry_v2/projection_fixed_20261112/moe_routing_scene3_orders428_437
 ```
 
+如果原0～1色标GIF看不清Token之间的小差异，重新运行上述`--render-only`即可补齐逐Token视图：
+`token_details.html`支持悬停、输入本帧Token ID、缩放/平移、Z高度过滤，以及绝对/放大色标切换。
+这里每个点使用自己的权重，不做XY网格平均；同XY不同高度仍可能重叠，可通过ID或Z过滤逐点查看。
+`routing_tokens.gif`及每帧`panel_tokens.png`使用整段序列统一的放大色标，并明确标出真实百分比范围；
+颜色差异不表示权重横跨0～100%，也不表示某专家权重一定大于50%。直方图与`token_summary.csv`统计原始Token的范围、分位数及哪一专家权重较大。
+每帧`token_weights.csv`保留所有Token的ID、XYZ、CF与RA权重；ID是本帧数组索引，不是跨帧目标编号。
+原`routing.gif`和网格平均视图继续保留，新视图无需GPU推理或重新训练。
+
 ## 源码和本轮目录
 
 - [Small源码](../../projects/occ_plugin/occupancy/detectors/radarocc_self_small.py)：负atan2/asin、采样轴序、BNC重排、先投影残差再相加。

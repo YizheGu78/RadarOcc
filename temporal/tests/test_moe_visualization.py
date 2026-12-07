@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from tools.temporal_vis.visualize_moe_routing import (
-    load_checkpoint_weights, rasterize_weights, render, sequence_indices, validate_tokens)
+    load_checkpoint_weights, rasterize_weights, render, sequence_indices, token_statistics, validate_tokens)
 
 
 class MoERoutingVisualizationTest(unittest.TestCase):
@@ -75,6 +75,16 @@ class MoERoutingVisualizationTest(unittest.TestCase):
             with self.subTest(weights=bad.tolist()), self.assertRaises(ValueError):
                 validate_tokens(xyz, bad)
 
+    def test_original_token_statistics_do_not_claim_identical_or_cf_dominant_gates(self):
+        weights = np.array([[.33, .67], [.38, .62], [.42, .58]])
+        summary = token_statistics(weights)
+        self.assertEqual(summary['tokens'], 3)
+        self.assertEqual(summary['cf_larger_tokens'], 0)
+        self.assertEqual(summary['ra_larger_tokens'], 3)
+        self.assertEqual(summary['cf_min'], .33)
+        self.assertEqual(summary['cf_max'], .42)
+        self.assertGreater(summary['cf_std'], 0)
+
     def test_sequence_selects_exact_consecutive_orders_not_list_positions(self):
         infos = [dict(scene_id=3, order_in_scene=430),
                  dict(scene_id=1, order_in_scene=428),
@@ -97,7 +107,7 @@ class MoERoutingVisualizationTest(unittest.TestCase):
             for order, cf in [(428, .2), (429, .8)]:
                 folder = root/'frames'/f'{order:06d}'
                 folder.mkdir(parents=True)
-                weights = np.array([[cf, 1-cf], [cf, 1-cf]])
+                weights = np.array([[cf, 1-cf], [cf+.01, .99-cf]])
                 np.savez_compressed(folder/'routing.npz', xyz=[[1., -1., 0.], [3., 1., 2.]],
                                     weights=weights, prediction_xyz=np.zeros((4, 4, 2), np.uint8))
                 rows.append(dict(order=order, token=f'3_{order}', camera=str(camera),
@@ -110,6 +120,19 @@ class MoERoutingVisualizationTest(unittest.TestCase):
             render(root, cell_size=1., fps=2.)
             self.assertTrue((root/'index.html').is_file())
             self.assertTrue((root/'summary.csv').is_file())
+            self.assertTrue((root/'token_details.html').is_file())
+            self.assertTrue((root/'routing_tokens.gif').is_file())
+            encoded = (root/'tokens_data.js').read_text()
+            tokens = json.loads(encoded.removeprefix('window.MOE_TOKEN_DATA=').strip().removesuffix(';'))
+            self.assertEqual(len(tokens['frames']), 2)
+            # Every original token survives, in the same order, with XYZ +
+            # two gates; no grid averaging or subsampling in this export.
+            np.testing.assert_allclose(tokens['frames'][0]['xyz'], [1., -1., 0., 3., 1., 2.])
+            np.testing.assert_allclose(tokens['frames'][0]['weights'], [.2, .8, .21, .79])
+            np.testing.assert_allclose(tokens['limits'], [[.2, .81], [.19, .8]])
+            self.assertIn('token_details.html', (root/'index.html').read_text())
+            for row in rows:
+                self.assertTrue((root/row['folder']/'token_weights.csv').is_file())
             settings = json.loads((root/'render_settings.json').read_text())
             self.assertEqual(settings['color_limits'], [0, 1])
             self.assertEqual(settings['empty_cells'], 'transparent')
