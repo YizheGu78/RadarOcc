@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -157,13 +159,52 @@ def sem_scal_loss(pred, ssc_target, ignore_index=255):
     return loss / count
 
 
-def CE_ssc_loss(pred, target, class_weights=None, ignore_index=255):
+def CE_ssc_loss(pred, target, class_weights=None, ignore_index=255,
+                distance_lambda=0.0, point_cloud_range=None):
     """
     :param: prediction: the predicted tensor, must be [BS, C, ...]
+
+    Optional dense-grid weighting uses physical voxel-center X coordinates:
+    w(x) = 1 + distance_lambda * (x / x_max)**2. Class weights and spatial
+    weights share the weighted-mean denominator. Zero uses the original CE
+    implementation exactly; no additional loss term is introduced.
     """
+    distance_lambda = float(distance_lambda)
+    if not math.isfinite(distance_lambda) or distance_lambda < 0:
+        raise ValueError('distance_lambda must be finite and nonnegative')
+    if distance_lambda > 0:
+        if pred.ndim != 5 or target.shape != pred.shape[:1] + pred.shape[2:]:
+            raise ValueError('Distance-weighted CE requires [B,C,X,Y,Z] logits and [B,X,Y,Z] targets')
+        if point_cloud_range is None or len(point_cloud_range) != 6:
+            raise ValueError('Distance-weighted CE requires a six-value point_cloud_range')
+        bounds = [float(v) for v in point_cloud_range]
+        x_min, x_max = bounds[0], bounds[3]
+        if not all(math.isfinite(v) for v in bounds) or not 0 <= x_min < x_max:
+            raise ValueError('Distance-weighted CE requires finite bounds and 0 <= x_min < x_max')
     if not (target != ignore_index).any():
         # CrossEntropyLoss(mean) otherwise returns NaN for zero valid targets.
         return pred.sum() * 0.0
+    if distance_lambda > 0:
+        # Accumulate the weighted voxel sum in at least FP32, even under AMP.
+        logits = pred.float() if pred.dtype in (torch.float16, torch.bfloat16) else pred
+        weights = None if class_weights is None else class_weights.to(logits)
+        labels = target.long()
+        per_voxel = F.cross_entropy(logits, labels, weight=weights,
+                                    ignore_index=ignore_index, reduction='none')
+        x = x_min + (torch.arange(pred.shape[2], device=pred.device,
+                                  dtype=logits.dtype) + 0.5) * ((x_max-x_min)/pred.shape[2])
+        spatial = (1 + distance_lambda * (x/x_max).square())[None, :, None, None]
+        valid = labels != ignore_index
+        effective = valid.to(logits.dtype)
+        if weights is not None:
+            # Ignored labels (e.g. 255) must never index the class-weight table.
+            effective = effective * weights[labels.masked_fill(~valid, 0)]
+        denominator = (effective * spatial).sum()
+        if denominator == 0:
+            return logits.sum() * 0.0
+        return (per_voxel * spatial).sum() / denominator
+
+    # Original unweighted-in-distance CE path, retained for lambda=0.
     criterion = nn.CrossEntropyLoss(
         weight=class_weights, ignore_index=ignore_index, reduction="mean"
     )

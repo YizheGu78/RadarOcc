@@ -1,4 +1,5 @@
 import copy
+import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -36,7 +37,8 @@ class OccHead(nn.Module):
         sample_from_img=False,
         train_cfg=None,
         test_cfg=None,
-        fp16 = False
+        fp16 = False,
+        ce_distance_lambda=0.0,
     ):
         super(OccHead, self).__init__()
         
@@ -48,6 +50,16 @@ class OccHead(nn.Module):
         self.num_level = num_level
         self.fine_topk = fine_topk
         self.fp16 = fp16
+        self.ce_distance_lambda = float(ce_distance_lambda)
+        if not math.isfinite(self.ce_distance_lambda) or self.ce_distance_lambda < 0:
+            raise ValueError('ce_distance_lambda must be finite and nonnegative')
+        if self.ce_distance_lambda > 0:
+            if cascade_ratio != 1:
+                raise ValueError('Distance-weighted CE currently supports dense cascade_ratio=1 only')
+            if (len(point_cloud_range) != 6
+                    or not all(math.isfinite(float(v)) for v in point_cloud_range)
+                    or not 0 <= point_cloud_range[0] < point_cloud_range[3]):
+                raise ValueError('Distance-weighted CE requires finite bounds and 0 <= x_min < x_max')
         
         self.point_cloud_range = torch.tensor(np.array(point_cloud_range)).float()
         self.final_occ_size = final_occ_size
@@ -330,7 +342,12 @@ class OccHead(nn.Module):
         # output_voxels = output_voxels.to(torch.float32) #only for 
 
         # igore 255 = ignore noise. we keep the loss bascward for the label=0 (free voxels)
-        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(output_voxels, target_voxels, self.class_weights.type_as(output_voxels), ignore_index=255)
+        # Original: distance weighting was not configurable.
+        # loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(output_voxels, target_voxels, self.class_weights.type_as(output_voxels), ignore_index=255)
+        loss_dict['loss_voxel_ce_{}'.format(tag)] = self.loss_voxel_ce_weight * CE_ssc_loss(
+            output_voxels, target_voxels, self.class_weights.type_as(output_voxels),
+            ignore_index=255, distance_lambda=self.ce_distance_lambda,
+            point_cloud_range=self.point_cloud_range)
         loss_dict['loss_voxel_sem_scal_{}'.format(tag)] = self.loss_voxel_sem_scal_weight * sem_scal_loss(output_voxels, target_voxels, ignore_index=255)
         loss_dict['loss_voxel_geo_scal_{}'.format(tag)] = self.loss_voxel_geo_scal_weight * geo_scal_loss(output_voxels, target_voxels, ignore_index=255, non_empty_idx=self.empty_idx)
         loss_dict['loss_voxel_lovasz_{}'.format(tag)] = self.loss_voxel_lovasz_weight * lovasz_softmax(torch.softmax(output_voxels, dim=1), target_voxels, ignore=255)

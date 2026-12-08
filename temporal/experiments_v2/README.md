@@ -66,6 +66,40 @@ T14旁路仍保留近场power屏蔽；所有方案严格加载全部权重，从
 “从头”表示不加载旧occupancy权重，不表示改成完整训练集。
 新单帧RadarOcc是T00，其余T模型均使用同一个修正后的Small主干；所有T模型都需要重训。
 
+## CenterFormer：可选的远距离 CE 加权
+
+现有配置`configs/centerformer.py`默认`model.pts_bbox_head.ce_distance_lambda=0.0`，
+不增加距离权重，沿用原CE和其他三项Loss。只有命令显式覆盖为正数时才启用；不改CenterFormer融合、预测或评价区域。
+
+加权发生在Occupancy输出体素上，按实际体素中心的前向X坐标计算，而不是雷达Token斜距或嵌套框差集：
+`w(x) = 1 + lambda * (x / x_max)^2`，本配置`x_max=51.2m`。
+`lambda=0.5`时，靠近原点的权重约1，接近51.2m时约1.5。
+CE先逐体素计算，保留已有类别权重`a[y]`，按
+`sum(w(x)*a[y]*(-log p[y])) / sum(w(x)*a[y])`归一化；GT=255不计入分子或分母。
+距离权重对free、Background、Foreground均生效；原有动态Loss归一化仍保留，空间上的相对梯度权重不会因此抵消。
+当前开关支持本实验的密集输出`OccHead`、`cascade_ratio=1`。默认lambda=0直接走原CE计算路径，无新增学习参数或checkpoint键。
+
+完整训练集、完整验证集、6epochs、seed42、从头训练的`lambda=0.5`对照：
+
+```bash
+source use_radarocc5060.sh
+bash tools/dist_train.sh \
+  temporal/experiments_v2/configs/centerformer.py 1 \
+  --seed 42 \
+  --work-dir work_dirs/geometry_v2/projection_fixed_20261112/centerformer_full_6ep_ce_distance_l05 \
+  --cfg-options \
+  data.train.ann_file=data/annotations/kradar_dict_train_official_temporal_doppler8.pkl \
+  data.val.ann_file=data/annotations/kradar_dict_val_official_temporal_doppler8.pkl \
+  data.test.ann_file=data/annotations/kradar_dict_val_official_temporal_doppler8.pkl \
+  runner.max_epochs=6 \
+  model.pts_bbox_head.ce_distance_lambda=0.5
+```
+
+数值使用小数点`0.5`。去掉最后一项（并去掉前一行续行符）或改成`0.0`即为不启用距离加权的基线，
+对照使用各自独立的`--work-dir`。不加载或恢复旧checkpoint，其他训练设置保持一致；best仍按完整验证集的全范围`SSC_mean`选择。
+日志中的`raw_voxel_ce_c_0`是归一化前的CE（启用时为距离加权CE），其他raw指标含义不变。
+已有训练进程不会自动采用本次修改；该Loss实验需要新启动训练，不能通过重新推理获得。
+
 ## T16：CenterFormer＋RA-ADTA共享主干MoE
 
 目的：比较两个时序专家是否互补，以及学习门控是否比固定等权融合有效。

@@ -1,6 +1,7 @@
 """Scratch run on the corrected Small projection; previous artifacts retained."""
 _base_ = ['../base.py']
 model = {'type': 'RadarOccP0Temporal',
+ 'pts_bbox_head': dict(ce_distance_lambda=0.0),  # CLI: model.pts_bbox_head.ce_distance_lambda=0.5
  'temporal_cfg': None,
  'p0_temporal_cfg': {'method': 'centerformer',
                      'bins_path': 'data/K-Radar-official-meta/resources/info_arr.mat',
