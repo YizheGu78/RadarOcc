@@ -202,6 +202,9 @@ def fusion_bypass(plugin, enabled):
 
 def fusion_target(model):
     """Find the fusion boundary, retaining current-frame preprocessing."""
+    cartesian = getattr(model, 'cartesian_fusion', None)
+    if cartesian is not None:
+        return cartesian, 'cartesian'
     box = getattr(model, 'box_z_fusion', None)
     if box is not None:
         return box, 'box'
@@ -218,6 +221,24 @@ def model_fusion_bypass(model, enabled):
     target, kind = fusion_target(model)
     if not enabled or target is None:
         yield
+        return
+    if kind == 'cartesian':
+        previous = dict(target.diagnostics)
+        had_forward = 'forward' in target.__dict__
+        original = target.__dict__.get('forward')
+        def current_cartesian_frame(current, *args, **kwargs):
+            target.diagnostics = dict(used_history=False, queries_with_history=0,
+                                      fusion_bypassed=True)
+            return current
+        target.forward = current_cartesian_frame
+        try:
+            yield
+        finally:
+            target.diagnostics = previous
+            if had_forward:
+                target.forward = original
+            else:
+                del target.forward
         return
     if kind != 'box':
         with fusion_bypass(target, True):
@@ -519,7 +540,8 @@ def document(output):
         '- 本轮模型复查还修正位置编码轴序、3D注意力初始化、FPN检查点重复更新BN、T14零power编码及损失/GT忽略边界；详见[模型审计报告](../../'+RUN_OUT+'/model_integrity/REPORT.md)。实际注册的occupancy head为occ_head_fp16.py，当前仍按FP32运行。',
         '- [共享训练配置](base.py)和[全部模型配置](configs/)：T00是修正后的RadarOcc Small；其他T项在同一主干上接入时序。',
         '- 当前表针对Small及继承它的时序模型；Full/Strict不在本轮安排中。CenterFormer/RODNet是移植的时序模块，最终任务仍为occupancy。', '',
-        '共同执行顺序：原始NPZ → 当前/历史P1选点 → 时序融合入口（此前讨论的P0，代码标作P1）→ Range Attention → Sparse Encoder → 球坐标Self-Attention → 修正后的Cartesian投影 → occupancy。', '',
+        'P0方案执行顺序：原始NPZ → 当前/历史P1选点 → 时序融合入口（此前讨论的P0，代码标作P1）→ Range Attention → Sparse Encoder → 球坐标Self-Attention → 修正后的Cartesian投影 → occupancy。',
+        'T17是独立Cartesian-KNN：每帧共享前端至笛卡尔投影后融合，再进入原occupancy encoder。144→256→144、4头、2m/每历史帧Top8；8帧片段平均梯度、历史前端截断、片段内缓存；缓存前端BN/Dropout保持eval但权重可训练。完整说明见[Cartesian-KNN](../cartesian/README.md)。此训练协议与P0不同。', '',
         '| 方案 | 配置 | 时序实现 |', '| --- | --- | --- |',
         '| T00单帧 | [current_only.py](configs/current_only.py) | 不融合历史帧 |',
         '| T01普通KNN、T02距离Top8 | [knn.py](configs/knn.py)、[distance_top8.py](configs/distance_top8.py) | [local_attention.py](../fusion/local_attention.py) |',
@@ -528,6 +550,8 @@ def document(output):
         '| T10 CenterFormer | [centerformer.py](configs/centerformer.py) | [centerformer/](../centerformer/) |',
         '| T11 RODNet TDC | [rodnet_tdc.py](configs/rodnet_tdc.py) | [rodnet/](../rodnet/) |',
         '| T12/T13 RA-ADTA | [ra_adta.py](configs/ra_adta.py)、[ra_adta_radius.py](configs/ra_adta_radius.py) | [ra_adta.py](../fusion/ra_adta.py) |',
+        '| T16 CenterFormer＋RA-ADTA MoE | [centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py) | [moe/](../moe/)调用原CenterFormer和RA-ADTA |',
+        '| T17 Cartesian-KNN | [cartesian_knn.py](configs/cartesian_knn.py)、[全量6轮](configs/cartesian_knn_full.py) | [cartesian/](../cartesian/)；独立配置启用，不改原单帧/P0源码 |',
         '| T14近场屏蔽、T15无对齐memory | [knn_mask37.py](configs/knn_mask37.py)、[unaligned_memory.py](configs/unaligned_memory.py) | power_mask与[unaligned_memory.py](../fusion/unaligned_memory.py) |', '',
         '## 先做哪些：建议按阶段执行', '',
         '| 阶段 | ID | 做什么、目的 |', '| --- | --- | --- |',

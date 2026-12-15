@@ -1579,5 +1579,84 @@
     "projection_version": "small_physical_model_audit_20261112",
     "comparison": "T15 vs T00：无显式对齐的历史memory；与KNN比较时同时存在结构差异",
     "rerun": "本轮从头重训；不得resume旧投影checkpoint"
+  },
+  {
+    "id": "T16",
+    "title": "CenterFormer＋RA-ADTA共享主干软门控MoE",
+    "kind": "occupancy-training",
+    "method": "centerformer_ra_adta_moe",
+    "config": "temporal/experiments_v2/configs/centerformer_ra_adta_moe.py",
+    "command": [
+      "bash",
+      "tools/dist_train.sh",
+      "temporal/experiments_v2/configs/centerformer_ra_adta_moe.py",
+      "1",
+      "--seed",
+      "42"
+    ],
+    "depends": [
+      "V13",
+      "V00",
+      "V07"
+    ],
+    "required": [],
+    "note": "修正主干；20%窗口；15 epochs；seed42；scratch；新目录",
+    "work_dir": "work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe",
+    "smoke_command": [
+      "python",
+      "tools/temporal/run_geometry_v2.py",
+      "model-smoke",
+      "T16",
+      "--index",
+      "10"
+    ],
+    "purpose": "检验CenterFormer与RA-ADTA两个已有时序模块的互补性，学习每个当前token应采用的专家权重，而非按近中远硬拼接预测。",
+    "procedure": "在Top-K之后、Range Attention之前调用原CenterFormerP0与TemporalPlugin(mode=ra_adta)；两分支使用同一批当前token和历史输入，门控融合连续描述符通道，保留离散索引通道，随后只执行一套共享Range Attention、主干和occupancy头。默认soft门控，初始专家各0.5且原零初始化修正保持恒等；scratch联合训练，不隐式加载旧专家或主干权重。",
+    "readout": "work_dirs/geometry_v2/projection_fixed_20261112/centerformer_ra_adta_moe/；验证SSC_mean、SC、Foreground及near/mid/far；记录门控分布、实际时间与显存。可配置record_routing供分析，完整整网接线看model_smoke/T16.json。",
+    "next_step": "与T10/T12及routing=mean对照，隔离学习门控的作用；routing=centerformer/ra_adta用于同一MoE权重的分支旁路诊断，不等同于单独训练的T10/T12。性能与空间/跨帧连续性均须另行验证。",
+    "priority": "新增主训练：双时序专家MoE",
+    "gt_usage": "门控、两个时序专家及共享主干使用occupancy训练标签；路由不读取GT，不按验证集最优区域硬分配。",
+    "series": "projection_fixed_20261112",
+    "projection_version": "small_physical_model_audit_20261112",
+    "comparison": "T16 vs T10/T12：共享主干的双时序专家；soft vs mean：学习门控相对固定等权融合的增益",
+    "rerun": "本轮从头重训；不得resume旧投影checkpoint"
+  },
+  {
+    "id": "T17",
+    "title": "笛卡尔特征KNN：144→256→144，片段缓存",
+    "kind": "occupancy-training",
+    "method": "cartesian_knn",
+    "config": "temporal/experiments_v2/configs/cartesian_knn.py",
+    "command": [
+      "bash",
+      "tools/dist_train.sh",
+      "temporal/experiments_v2/configs/cartesian_knn.py",
+      "1",
+      "--seed",
+      "42"
+    ],
+    "depends": [
+      "V13",
+      "V00"
+    ],
+    "required": [],
+    "note": "修正主干；20%窗口；15 epochs；seed42；scratch；新目录；单GPU/B1；8帧片段平均梯度；历史前端截断；片段内缓存；前端BN/Dropout保持eval",
+    "work_dir": "work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn",
+    "smoke_command": [
+      "python",
+      "tools/temporal/run_geometry_v2.py",
+      "model-smoke",
+      "T17"
+    ],
+    "purpose": "在笛卡尔投影之后检验普通KNN特征融合，保留原P0的2m/每历史帧Top8、相对位置/时间Attention和乘性修正。",
+    "procedure": "每帧共享前端生成144维XYZ体素，历史特征截断并缓存；144→256→144、4头，融合后进入原occupancy encoder。8帧连续片段内权重固定，逐帧反传平均Loss，片段末更新并清缓存；片段间打乱。当前前端权重可训练，缓存前端BN/Dropout使用eval模式。",
+    "readout": "work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn/；看原有累计与near/mid/far指标、cart_cache_hits、cart_prefix_forwards及峰值显存/时间。GPU整网检查：model-smoke T17 --index 10。",
+    "next_step": "先验证此独立方案；相对P0还改变了隐藏维度、历史梯度边界与有效批量，不能只把差异归因于插入位置。全量6轮使用cartesian_knn_full.py。",
+    "priority": "新增主训练：Cartesian KNN",
+    "gt_usage": "GT仅进入原occupancy Loss/评价；KNN候选为有效历史网格，不使用GT或目标框筛选。",
+    "series": "projection_fixed_20261112",
+    "projection_version": "small_physical_model_audit_20261112",
+    "comparison": "T17 vs T00/T01：笛卡尔时序方案总体表现；插入位置/256维/梯度截断/片段平均共同改变，需按问题另设匹配对照",
+    "rerun": "本轮从头重训；不得resume旧投影checkpoint"
   }
 ]

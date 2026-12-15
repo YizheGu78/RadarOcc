@@ -18,7 +18,8 @@
 - [共享训练配置](base.py)和[全部模型配置](configs/)：T00是修正后的RadarOcc Small；其他T项在同一主干上接入时序。
 - 当前表针对Small及继承它的时序模型；Full/Strict不在本轮安排中。CenterFormer/RODNet是移植的时序模块，最终任务仍为occupancy。
 
-共同执行顺序：原始NPZ → 当前/历史P1选点 → 时序融合入口（此前讨论的P0，代码标作P1）→ Range Attention → Sparse Encoder → 球坐标Self-Attention → 修正后的Cartesian投影 → occupancy。
+P0方案执行顺序：原始NPZ → 当前/历史P1选点 → 时序融合入口（此前讨论的P0，代码标作P1）→ Range Attention → Sparse Encoder → 球坐标Self-Attention → 修正后的Cartesian投影 → occupancy。
+T17是独立Cartesian-KNN：每帧共享前端至笛卡尔投影后融合，再进入原occupancy encoder。144→256→144、4头、2m/每历史帧Top8；8帧片段平均梯度、历史前端截断、片段内缓存；缓存前端BN/Dropout保持eval但权重可训练。完整说明见[Cartesian-KNN](../cartesian/README.md)。此训练协议与P0不同。
 
 | 方案 | 配置 | 时序实现 |
 | --- | --- | --- |
@@ -30,6 +31,7 @@
 | T11 RODNet TDC | [rodnet_tdc.py](configs/rodnet_tdc.py) | [rodnet/](../rodnet/) |
 | T12/T13 RA-ADTA | [ra_adta.py](configs/ra_adta.py)、[ra_adta_radius.py](configs/ra_adta_radius.py) | [ra_adta.py](../fusion/ra_adta.py) |
 | T16 CenterFormer＋RA-ADTA MoE | [centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py) | [moe/](../moe/)调用原CenterFormer和RA-ADTA |
+| T17 Cartesian-KNN | [cartesian_knn.py](configs/cartesian_knn.py)、[全量6轮](configs/cartesian_knn_full.py) | [cartesian/](../cartesian/)；独立配置启用，不改原单帧/P0源码 |
 | T14近场屏蔽、T15无对齐memory | [knn_mask37.py](configs/knn_mask37.py)、[unaligned_memory.py](configs/unaligned_memory.py) | power_mask与[unaligned_memory.py](../fusion/unaligned_memory.py) |
 
 ## 先做哪些：建议按阶段执行
@@ -136,6 +138,7 @@ power配对自2026-11-16使用用户固定的C门限（Y=2/2/1.5m，中心距离
 | T14 | KNN近场power屏蔽消融（可选） | 检查近车区域强回波是否干扰普通KNN融合，屏蔽它们能否改善occupancy。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T14` |
 | T15 | 无显式自车对齐的历史memory对照（可选） | 补回之前无显式自车对齐的历史memory方案，检验历史描述符本身是否能提供收益。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T15` |
 | T16 | CenterFormer＋RA-ADTA共享主干MoE | 学习每个当前token的专家权重，比较双时序分支与单专家、固定等权融合的精度和成本。 | 新方案，从头联合训练；不自动加载旧权重 | V13, V00, V07 | `python tools/temporal/run_geometry_v2.py run T16` |
+| T17 | 笛卡尔特征KNN：144→256→144，片段缓存 | 在笛卡尔投影之后检验普通KNN特征融合，保留原P0的2m/每历史帧Top8、相对位置/时间Attention和乘性修正。 | 本轮从头重训；不得resume旧投影checkpoint | V13, V00 | `python tools/temporal/run_geometry_v2.py run T17` |
 
 ## 训练、检查和看结果的通用用法
 
@@ -1505,4 +1508,39 @@ python tools/temporal/run_geometry_v2.py resume T16 --checkpoint work_dirs/geome
 
 全量6epochs训练、对应验证与固定等权消融的完整命令见[README的T16章节](README.md#t16centerformerra-adta共享主干moe)。
 配置：[centerformer_ra_adta_moe.py](configs/centerformer_ra_adta_moe.py)；模块：[moe/](../moe/)。
+
+### T17 笛卡尔特征KNN：144→256→144，片段缓存
+
+**运行定位：** 新增主训练：Cartesian KNN。直接前置：V13, V00。
+
+**本轮处理：** 本轮从头重训；不得resume旧投影checkpoint。当前记录：本轮待运行。
+
+**目的：** 在笛卡尔投影之后检验普通KNN特征融合，保留原P0的2m/每历史帧Top8、相对位置/时间Attention和乘性修正。
+
+**具体做什么：** 每帧共享前端生成144维XYZ体素，历史特征截断并缓存；144→256→144、4头，融合后进入原occupancy encoder。8帧连续片段内权重固定，逐帧反传平均Loss，片段末更新并清缓存；片段间打乱。当前前端权重可训练，缓存前端BN/Dropout使用eval模式。
+
+**产物与怎么看：** work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn/；看原有累计与near/mid/far指标、cart_cache_hits、cart_prefix_forwards及峰值显存/时间。GPU整网检查：model-smoke T17 --index 10。
+
+**对比谁：** T17 vs T00/T01：笛卡尔时序方案总体表现；插入位置/256维/梯度截断/片段平均共同改变，需按问题另设匹配对照
+
+**和后续实验的关系：** 先验证此独立方案；相对P0还改变了隐藏维度、历史梯度边界与有效批量，不能只把差异归因于插入位置。全量6轮使用cartesian_knn_full.py。
+
+**GT怎么用：** GT仅进入原occupancy Loss/评价；KNN候选为有效历史网格，不使用GT或目标框筛选。
+
+**配置备注：** 修正主干；20%窗口；15 epochs；seed42；scratch；新目录；单GPU/B1；8帧片段平均梯度；历史前端截断；片段内缓存；前端BN/Dropout保持eval。
+
+**运行命令：**
+
+```bash
+python tools/temporal/run_geometry_v2.py run T17
+```
+
+**展开后的实际命令：**
+
+```bash
+bash tools/dist_train.sh temporal/experiments_v2/configs/cartesian_knn.py 1 --seed 42
+python tools/temporal/run_geometry_v2.py run T17 --smoke
+python tools/temporal/run_geometry_v2.py val T17 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn/best_SSC_mean_epoch_N.pth
+python tools/temporal/run_geometry_v2.py resume T17 --checkpoint work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn/latest.pth
+```
 

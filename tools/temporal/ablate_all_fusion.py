@@ -40,6 +40,7 @@ def model_signature(model):
         power_mask=temporal.get('power_mask'),
         box=(model.get('box_z_cfg') or {}).get('mode'),
         port=(model.get('p0_temporal_cfg') or {}).get('method'),
+        cartesian=model.get('cartesian_temporal_cfg'),
         unaligned=model.get('unaligned_temporal') is not None)
 
 

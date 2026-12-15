@@ -351,6 +351,12 @@ class ModelIntegrityTests(unittest.TestCase):
                         for name in ('pts_middle_encoder', 'occ_encoder_backbone', 'pts_bbox_head'):
                             self.assertFalse(any(hasattr(child, name)
                                                  for child in plugin.modules()))
+                    if identifier == 'T17':
+                        from temporal.cartesian.fusion import CartesianKNNFusion
+                        self.assertIsNone(model.temporal_plugin)
+                        self.assertIsInstance(model.cartesian_fusion, CartesianKNNFusion)
+                        self.assertEqual(model.cartesian_fusion.output.weight.shape,(144,256))
+                        self.assertEqual(int(torch.count_nonzero(model.cartesian_fusion.output.weight)),0)
                     for module in model.modules():
                         if isinstance(module,DeformSelfAttention3DCustom) or module.__class__.__name__=='DeformCrossAttention3DCustom':
                             self.assertEqual(int(torch.count_nonzero(module.sampling_offsets.weight)),0)
@@ -360,7 +366,7 @@ class ModelIntegrityTests(unittest.TestCase):
                         temporary_synthetic_ranker=substituted))
                     del model
                     gc.collect()
-        self.assertEqual(len(checked),17)
+        self.assertEqual(len(checked),18)
         PROBES['model_constructors']=checked
 
     def test_mask37_then_actual_range_attention(self):

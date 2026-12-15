@@ -417,3 +417,13 @@ off保留联合训练过的主干，不能代替独立T00；旧投影权重不�
 
 完整GT生成和坐标修正依据见[投影修正报告](../../outputs/projection_chain_audit/20261112_fixed/REPORT.md)。
 CPU几何、权重结构兼容性通过不等于GPU整网已验证，也不保证重训后IoU提升。
+## Cartesian-KNN：笛卡尔特征时序（T17）
+
+新增方案通过 `cartesian_temporal_cfg` 独立启用；原单帧/P0配置不变。
+默认144→256→144、4头、2米/每历史帧Top8，历史前端截断，8帧连续片段内复用缓存、片段末更新并清空。
+完整流程、缓存/归一化边界、全量命令及限制见 [Cartesian-KNN说明](../cartesian/README.md)。
+
+```bash
+python tools/temporal/run_geometry_v2.py model-smoke T17 --index 10
+bash tools/dist_train.sh temporal/experiments_v2/configs/cartesian_knn_full.py 1 --seed 42
+```

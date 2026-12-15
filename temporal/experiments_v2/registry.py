@@ -141,7 +141,8 @@ def experiments():
               ('T13', 'ra_adta_radius', 'RA-ADTA radius-anchor消融（可选）', ['V00'], []),
               ('T14', 'knn_mask37', 'KNN近场power屏蔽消融（可选）', ['V00'], []),
               ('T15', 'unaligned_memory', '无显式自车对齐的历史memory对照（可选）', ['V00'], []),
-              ('T16', 'centerformer_ra_adta_moe', 'CenterFormer＋RA-ADTA共享主干软门控MoE', ['V00', 'V07'], [])]
+              ('T16', 'centerformer_ra_adta_moe', 'CenterFormer＋RA-ADTA共享主干软门控MoE', ['V00', 'V07'], []),
+              ('T17', 'cartesian_knn', '笛卡尔特征KNN：144→256→144，片段缓存', ['V00'], [])]
     for identifier, name, title, dependencies, required in train:
         config = f'temporal/experiments_v2/configs/{name}.py'
         rows.append(dict(id=identifier, title=title, kind='occupancy-training', method=name,
@@ -174,6 +175,8 @@ def experiments():
                 row['readout'] = row['readout'].replace(WORK+'/'+row['method']+'/', row['work_dir']+'/')
                 row['procedure'] = '固定C门限，使用新P05/P06。'+row['procedure']
                 row['note'] += '；C门限；与旧B结果分目录'
+            if row['id'] == 'T17':
+                row['note'] += '；单GPU/B1；8帧片段平均梯度；历史前端截断；片段内缓存；前端BN/Dropout保持eval'
         if row['id'] == 'P03':
             row['readout'] = row['readout'].replace('work_dirs/geometry_v2/ranker', WORK+'/ranker')
         if row['id'] == 'P04':
@@ -422,6 +425,12 @@ EXPERIMENT_DETAILS = {
         'work_dirs/geometry_v2/centerformer_ra_adta_moe/；验证SSC_mean、SC、Foreground及near/mid/far；记录门控分布、实际时间与显存。可配置record_routing供分析，完整整网接线看model_smoke/T16.json。',
         '与T10/T12及routing=mean对照，隔离学习门控的作用；routing=centerformer/ra_adta用于同一MoE权重的分支旁路诊断，不等同于单独训练的T10/T12。性能与空间/跨帧连续性均须另行验证。',
         '新增主训练：双时序专家MoE', '门控、两个时序专家及共享主干使用occupancy训练标签；路由不读取GT，不按验证集最优区域硬分配。'),
+    'T17': details(
+        '在笛卡尔投影之后检验普通KNN特征融合，保留原P0的2m/每历史帧Top8、相对位置/时间Attention和乘性修正。',
+        '每帧共享前端生成144维XYZ体素，历史特征截断并缓存；144→256→144、4头，融合后进入原occupancy encoder。8帧连续片段内权重固定，逐帧反传平均Loss，片段末更新并清缓存；片段间打乱。当前前端权重可训练，缓存前端BN/Dropout使用eval模式。',
+        'work_dirs/geometry_v2/cartesian_knn/；看原有累计与near/mid/far指标、cart_cache_hits、cart_prefix_forwards及峰值显存/时间。GPU整网检查：model-smoke T17 --index 10。',
+        '先验证此独立方案；相对P0还改变了隐藏维度、历史梯度边界与有效批量，不能只把差异归因于插入位置。全量6轮使用cartesian_knn_full.py。',
+        '新增主训练：Cartesian KNN', 'GT仅进入原occupancy Loss/评价；KNN候选为有效历史网格，不使用GT或目标框筛选。'),
 }
 
 COMPARISONS = {
@@ -442,4 +451,5 @@ COMPARISONS = {
     'T14': 'T14 vs T01：近场power屏蔽；不是新增独立主方法',
     'T15': 'T15 vs T00：无显式对齐的历史memory；与KNN比较时同时存在结构差异',
     'T16': 'T16 vs T10/T12：共享主干的双时序专家；soft vs mean：学习门控相对固定等权融合的增益',
+    'T17': 'T17 vs T00/T01：笛卡尔时序方案总体表现；插入位置/256维/梯度截断/片段平均共同改变，需按问题另设匹配对照',
 }
