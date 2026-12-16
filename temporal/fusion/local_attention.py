@@ -3,6 +3,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 import torch
 from torch import nn
+from ..core.learned_topk import masked_topk
 
 
 def local_neighbors(xyz, valid_mask, k=8, radius_m=2.0, point_valid_mask=None):
@@ -40,7 +41,8 @@ def local_neighbors(xyz, valid_mask, k=8, radius_m=2.0, point_valid_mask=None):
 class LocalTemporalAttention(nn.Module):
     def __init__(self, channels=8, embed_dims=32, num_heads=4,
                  neighbors_per_frame=8, radius_m=2.0, chunk_size=1024,
-                 time_scale_frames=3.0, max_log_correction=0.5, selection=None):
+                 time_scale_frames=3.0, max_log_correction=0.5, selection=None,
+                 search_k=None):
         super().__init__()
         if channels != 8 or embed_dims % num_heads or min(
                 embed_dims, num_heads, neighbors_per_frame, chunk_size) <= 0:
@@ -48,6 +50,9 @@ class LocalTemporalAttention(nn.Module):
         if min(radius_m, time_scale_frames, max_log_correction) <= 0:
             raise ValueError('Attention scales must be positive')
         self.k, self.radius_m, self.chunk_size = neighbors_per_frame, radius_m, chunk_size
+        self.search_k = self.k if search_k is None else search_k
+        if self.search_k < self.k or (selection is not None and search_k is not None):
+            raise ValueError('search_k must cover K and is only for spherical KNN')
         self.heads, self.dim = num_heads, embed_dims // num_heads
         self.time_scale = time_scale_frames
         self.max_correction = max_log_correction
@@ -68,8 +73,23 @@ class LocalTemporalAttention(nn.Module):
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
+    def attention_logits(self, query, history, pos):
+        """Unbiased logits on the selected history, shared with the P0 replay."""
+        q = self.q(query).view(-1, self.heads, self.dim)
+        key = (self.k_proj(history) + pos).view(len(query), -1, self.heads, self.dim)
+        return (q[:, None] * key).sum(-1) / self.dim**0.5
+
+    @staticmethod
+    def attention_weights(logits, good, bias=None):
+        """Normalize over all past frames jointly, separately for each head."""
+        if bias is not None:
+            logits = logits + bias[..., None]
+        logits = logits.masked_fill(~good[..., None], -1e9)
+        weights = logits.softmax(dim=1) * good[..., None]
+        return weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-9)
+
     def forward(self, features, aligned_xyz, frame_offsets, valid_mask, point_valid_mask=None,
-                timestamps=None, query_indices=None):
+                timestamps=None, query_indices=None, motion=None):
         current = features[:, -1]
         if features.shape[-1] != 8 or not torch.isfinite(features).all():
             raise ValueError('P1 descriptors must be finite with 8 channels')
@@ -77,6 +97,7 @@ class LocalTemporalAttention(nn.Module):
         if t == 1:
             return current, dict(used_history=False, queries_with_history=0)
         sparse = query_indices is not None
+        rank = motion is not None and motion.ranking > 0
         if sparse:
             if len(query_indices) != b:
                 raise ValueError('query_indices must contain one array per batch item')
@@ -87,13 +108,15 @@ class LocalTemporalAttention(nn.Module):
                 raise ValueError('Sparse query budgets currently require Box Top-8 selection')
             from ..core.sparse_topk import select_query_subset
             ids_np, mask_np = select_query_subset(self.selector, features, aligned_xyz,
-                valid_mask, timestamps, point_valid_mask, query_indices)
+                valid_mask, timestamps, point_valid_mask, query_indices, motion=motion)
         elif self.selector is None:
-            ids_np, mask_np = local_neighbors(aligned_xyz, valid_mask, self.k, self.radius_m,
+            if rank and self.search_k == self.k:
+                raise ValueError('Doppler ranking needs search_k > neighbors_per_frame')
+            ids_np, mask_np = local_neighbors(aligned_xyz, valid_mask, self.search_k, self.radius_m,
                                             point_valid_mask=point_valid_mask)
         else:
             ids_np, mask_np = self.selector(features, aligned_xyz, valid_mask,
-                timestamps=timestamps, point_valid_mask=point_valid_mask)
+                timestamps=timestamps, point_valid_mask=point_valid_mask, motion=motion)
         if not any(m.any() for m in mask_np):
             return current, dict(used_history=False, queries_with_history=0)
         device = features.device
@@ -118,17 +141,28 @@ class LocalTemporalAttention(nn.Module):
                 end = min(start+self.chunk_size, len(selected))
                 qids = selected_t[start:end]
                 ix, good = ids[start:end], mask[start:end]
+                if self.selector is None and self.search_k > self.k:
+                    ix = ix.reshape(end-start, t-1, self.search_k)
+                    good = good.reshape_as(ix)
+                    if rank:
+                        delta = hist_xyz[batch][ix] - xyz[batch, -1, qids, None, None]
+                        score = -torch.linalg.vector_norm(delta, dim=-1)
+                        score = score + motion.ranking * motion.score(batch, qids, ix)
+                        order, good = masked_topk(score, good, self.k)
+                        ix = ix.gather(-1, order)
+                    else:
+                        # cKDTree returns distance-sorted neighbours per frame.
+                        ix, good = ix[..., :self.k], good[..., :self.k]
+                    ix, good = ix.flatten(1), good.flatten(1)
                 rel = (hist_xyz[batch][ix] - xyz[batch, -1, qids, None]) / self.radius_m
                 dt = hist_time[batch][ix, None] / self.time_scale
                 pos = self.position(torch.cat((rel, dt), dim=-1))
                 kv = history[batch][ix]
-                q = self.q(encoded[batch, -1, qids]).view(-1, self.heads, self.dim)
-                key = (self.k_proj(kv) + pos).view(end-start, -1, self.heads, self.dim)
-                value = (self.v(kv) + pos).view_as(key)
-                logits = (q[:, None] * key).sum(-1) / self.dim**0.5
-                logits = logits.masked_fill(~good[..., None], -1e9)
-                weights = logits.softmax(dim=1) * good[..., None]
-                weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-9)
+                logits = self.attention_logits(encoded[batch, -1, qids], kv, pos)
+                value = (self.v(kv) + pos).view(end-start, -1, self.heads, self.dim)
+                bias = (motion.attention * motion.score(batch, qids, ix)
+                        if motion is not None and motion.attention else None)
+                weights = self.attention_weights(logits, good, bias)
                 mixed = (weights[..., None] * value).sum(dim=1).flatten(1)
                 correction = self.max_correction * torch.tanh(self.output(mixed))
                 correction = correction * good.any(dim=1, keepdim=True)

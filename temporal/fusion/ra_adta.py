@@ -7,6 +7,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from ..core.range_anisotropic_geometry import RangeAnisotropicGeometry
+from ..core.learned_topk import masked_topk
 from .sparse_deformable_sampler import (anisotropic_candidates, anisotropic_knn_candidates,
                                         masked_softmax, sparse_sample)
 
@@ -19,7 +20,7 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
                  temperature=0.5, interpolation_cutoff=2.0, chunk_size=256,
                  search_chunk_size=256, time_scale_frames=3.0,
                  max_log_correction=0.5, checkpoint_chunks=True,
-                 search_mode='radius_anchor'):
+                 search_mode='radius_anchor', search_pool_size=None):
         super().__init__()
         sizes = (embed_dims, num_heads, sampling_points_per_head, candidate_pool_size,
                  chunk_size, search_chunk_size)
@@ -34,6 +35,9 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
                                                 alpha_elevation, min_angular_scale_m)
         self.heads, self.dim = num_heads, embed_dims // num_heads
         self.points, self.pool = sampling_points_per_head, candidate_pool_size
+        self.search_pool = self.pool if search_pool_size is None else search_pool_size
+        if self.search_pool < self.pool or (self.search_pool > self.pool and search_mode != 'anisotropic_knn'):
+            raise ValueError('Expanded search pool requires anisotropic KNN and search_pool_size >= K')
         self.chunk_size, self.search_chunk_size = chunk_size, search_chunk_size
         self.bound, self.temperature, self.cutoff = offset_bound, temperature, interpolation_cutoff
         self.time_scale, self.max_correction = time_scale_frames, max_log_correction
@@ -63,7 +67,7 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
         nn.init.zeros_(self.output.bias)
 
     def _fuse_chunk(self, current, history, history_key, history_value,
-                    ids, good, local, relative_time):
+                    ids, good, local, relative_time, candidate_bias=None):
         queries, frames, _ = ids.shape
         candidates = history[ids]
         context_weights = masked_softmax(-local.square().sum(-1) / 2, good, dim=-1)
@@ -72,13 +76,23 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
         offset_input = torch.cat((current[:, None].expand(-1, frames, -1), context, dt), dim=-1)
         offsets = self.bound * torch.tanh(self.offset(offset_input)).view(
             queries, frames, self.heads, self.points, 3)
-        key, value, sample_valid = sparse_sample(history_key[ids], history_value[ids],
+        values = history_value[ids]
+        if candidate_bias is not None:
+            # Interpolate scalar consistency with exactly the same masked
+            # Gaussian weights as V, including gradients to the offsets.
+            bias = candidate_bias[..., None, None].expand(*values.shape[:-1], 1)
+            values = torch.cat((values, bias), -1)
+        key, value, sample_valid = sparse_sample(history_key[ids], values,
             local, offsets, good, self.temperature, self.cutoff)
+        if candidate_bias is not None:
+            sample_bias, value = value[..., -1], value[..., :-1]
         sample_dt = dt[:, :, None, None].expand(-1, -1, self.heads, self.points, -1)
         position = self.position(torch.cat((offsets, sample_dt), dim=-1))
         key, value = key + position, value + position
         query = self.q(current).view(queries, self.heads, self.dim)
         logits = (query[:, None, :, None] * key).sum(-1) / self.dim ** 0.5
+        if candidate_bias is not None:
+            logits = logits + sample_bias
         logits = logits.permute(0, 2, 1, 3).reshape(queries, self.heads, -1)
         valid = sample_valid.permute(0, 2, 1, 3).reshape_as(logits)
         weights = masked_softmax(logits, valid, dim=-1).view(
@@ -88,7 +102,8 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
         has_history = sample_valid.any(dim=(1, 2, 3))
         return correction * has_history[:, None], has_history
 
-    def forward(self, features, aligned_xyz, frame_offsets, valid_mask, point_valid_mask=None):
+    def forward(self, features, aligned_xyz, frame_offsets, valid_mask, point_valid_mask=None,
+                motion=None):
         if features.ndim != 4 or features.shape[-1] != 8 or not torch.isfinite(features).all():
             raise ValueError('P1 descriptors must be finite [B,T,N,8]')
         b, t, n, _ = features.shape
@@ -107,8 +122,10 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
             return current, dict(used_history=False, queries_with_history=0)
         candidate_search = (anisotropic_knn_candidates if self.search_mode == 'anisotropic_knn'
                             else anisotropic_candidates)
+        if motion is not None and motion.ranking and self.search_pool == self.pool:
+            raise ValueError('RA-ADTA ranking requires search_pool_size > candidate_pool_size')
         ids_np, good_np, local_np = candidate_search(aligned_xyz, valid_mask,
-            self.geometry, self.pool, self.bound, self.cutoff, self.search_chunk_size,
+            self.geometry, self.search_pool, self.bound, self.cutoff, self.search_chunk_size,
             point_valid_mask)
         if not good_np.any():
             return current, dict(used_history=False, queries_with_history=0)
@@ -132,12 +149,21 @@ class RangeAwareDeformableTemporalAttention(nn.Module):
             chunks = []
             for start in range(0, n, self.chunk_size):
                 end = min(start + self.chunk_size, n)
+                ix, mask, coords = (v[batch, start:end] for v in (ids, good, local))
+                consistency = motion.score(batch, slice(start, end), ix) if motion is not None else None
+                if self.search_pool > self.pool:
+                    scores = -torch.linalg.vector_norm(coords, dim=-1)
+                    if motion is not None and motion.ranking:
+                        scores = scores + motion.ranking * consistency
+                    order, mask = masked_topk(scores, mask, self.pool)
+                    ix = ix.gather(-1, order)
+                    coords = coords.gather(-2, order[..., None].expand(-1, -1, -1, 3))
+                    if consistency is not None:
+                        consistency = consistency.gather(-1, order)
+                bias = (motion.attention * consistency
+                        if motion is not None and motion.attention else None)
                 args = (encoded[batch, -1, start:end], history[batch], history_key[batch],
-                        history_value[batch],
-                        ids[batch, start:end],
-                        good[batch, start:end],
-                        local[batch, start:end],
-                        relative_time[batch])
+                        history_value[batch], ix, mask, coords, relative_time[batch], bias)
                 if self.checkpoint_chunks and self.training and torch.is_grad_enabled():
                     correction, has_history = checkpoint(self._fuse_chunk, *args, use_reentrant=False)
                 else:

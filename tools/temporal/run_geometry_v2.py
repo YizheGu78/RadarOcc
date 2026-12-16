@@ -78,14 +78,15 @@ def write_json_atomic(path, value):
     temporary.replace(path)
 
 
-def model_smoke(identifier, index=0):
+def model_smoke(identifier, index=0, spec=None):
     """Real one-batch CUDA forward/backward + val inference, with no weight save."""
     import copy
     import importlib
     import numpy as np
     import torch
     from mmcv import Config
-    spec = experiments()[identifier]
+    if spec is None:
+        spec = experiments()[identifier]
     if spec['kind'] != 'occupancy-training':
         raise ValueError('model-smoke requires a T training ID')
     if not torch.cuda.is_available():

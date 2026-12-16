@@ -6,6 +6,9 @@ Position is expressed in each frame's ORIGINAL spherical index coordinates.
 """
 import torch
 from torch import nn
+from torch.nn import functional as F
+from ..core.doppler_guidance import build_guidance
+from ..core.ego_alignment import RadarBinGeometry
 
 
 class CrossBlock(nn.Module):
@@ -18,10 +21,15 @@ class CrossBlock(nn.Module):
         self.ffn = nn.Sequential(nn.Linear(dim, dim * ffn_ratio), nn.GELU(),
                                  nn.Linear(dim * ffn_ratio, dim))
 
-    def forward(self, query, memory, padding_mask=None):
+    def forward(self, query, memory, padding_mask=None, bias=None):
         normalized = self.memory_norm(memory)
+        if bias is not None:
+            bias = bias.masked_fill(padding_mask[:, None], -torch.inf)
+            bias = (bias[0] if len(bias) == 1
+                    else bias.repeat_interleave(self.attention.num_heads, 0))
+            padding_mask = None
         update, _ = self.attention(self.query_norm(query), normalized, normalized,
-                                   key_padding_mask=padding_mask, need_weights=False)
+                                   key_padding_mask=padding_mask, attn_mask=bias, need_weights=False)
         query = query + update
         return query + self.ffn(self.ffn_norm(query))
 
@@ -30,8 +38,14 @@ class UnalignedMemoryTemporal(nn.Module):
     def __init__(self, channels=8, embed_dims=64, num_heads=4, num_layers=2,
                  memory_tokens=256, chunk_size=1024, ffn_ratio=2,
                  coord_scales=(256., 107., 37.), time_scale_frames=3.,
-                 max_log_correction=0.5):
+                 max_log_correction=0.5, doppler_guidance=None,
+                 bins_path='data/K-Radar-official-meta/resources/info_arr.mat'):
         super().__init__()
+        self.guidance = build_guidance(doppler_guidance)
+        if self.guidance:
+            if self.guidance.ranking:
+                raise ValueError('Unaligned latent memory supports B only')
+            self.range_bins = RadarBinGeometry.from_file(bins_path).bins[0]
         if channels != 8:
             raise ValueError('P1 currently requires the 8-channel Doppler descriptor')
         sizes = (embed_dims, num_heads, num_layers, memory_tokens, chunk_size, ffn_ratio)
@@ -60,9 +74,35 @@ class UnalignedMemoryTemporal(nn.Module):
         nn.init.zeros_(self.output.weight)
         nn.init.zeros_(self.output.bias)
 
+    @torch.no_grad()
+    def _memory_bias(self, motion, batch, frame, source, ranges):
+        """Average S over each latent's original compressor attention distribution.
+
+        Recompute detached QK in small blocks to keep the original SDPA forward
+        and avoid storing all heads' weights in the training graph. S only
+        depends on current range: at most 175 distinct rows on RadarOcc Small.
+        """
+        block = self.compressor
+        attn = block.attention
+        dim = attn.head_dim
+        wq, wk, _ = attn.in_proj_weight.chunk(3)
+        bq, bk, _ = attn.in_proj_bias.chunk(3)
+        q = F.linear(block.query_norm(self.latents[0]), wq, bq).view(-1, attn.num_heads, dim)
+        k = F.linear(block.memory_norm(source), wk, bk).view(-1, attn.num_heads, dim)
+        weights = torch.cat([
+            (torch.einsum('mhd,nhd->hmn', chunk, k) / dim**.5).softmax(-1).mean(0)
+            for chunk in q.split(32)], 0)
+        ids = torch.arange(len(source), device=source.device) + frame * len(source)
+        scores = []
+        for r in ranges.split(16):
+            radial = (r[:, None] - motion.history[batch, ids]) / motion.dt[batch, ids]
+            s = motion.config.consistency(radial, motion.speed[batch, ids], motion.weights[batch, ids])
+            scores.append(s @ weights.T)
+        return torch.cat(scores) * motion.attention
+
     def forward(self, features, coords, poses=None, frame_offsets=None,
                 doppler=None, valid_mask=None, timestamps=None):
-        # poses/doppler/timestamps are deliberately unused interface arguments.
+        # No pose or spatial correspondence is used, including in arm B.
         if features.ndim != 4 or features.shape[-1] != 8 or features.shape[2] == 0:
             raise ValueError('features must be nonempty [B,T,N,8]')
         b, t, n, _ = features.shape
@@ -96,15 +136,24 @@ class UnalignedMemoryTemporal(nn.Module):
         encoded = (self.input(torch.sign(x) * torch.log1p(x.abs()))
                    + self.position(xyz / self.coord_scales)
                    + self.time((gaps / self.time_scale)[..., None])[:, :, None])
-        memories = []
+        motion = (self.guidance.prepare(x, xyz[..., 0], self.range_bins, timestamps, mask)
+                  if self.guidance else None)
+        if motion is not None:
+            ranges, range_ids = torch.unique(motion.current, return_inverse=True)
+        memories, biases = [], []
         for frame in range(t - 1):
             active = mask[:, frame].nonzero(as_tuple=True)[0]
             memory = encoded.new_zeros(b, self.memory_tokens, encoded.shape[-1])
+            if motion is not None:
+                biases.append(encoded.new_zeros(b, len(ranges), self.memory_tokens))
             if active.numel():
                 source = encoded[:, frame].index_select(0, active)
                 latent = self.latents.expand(active.numel(), -1, -1)
                 compressed = self.compressor(latent, source)
                 memory = memory.index_copy(0, active, compressed)
+                if motion is not None:
+                    for ix, batch in enumerate(active.tolist()):
+                        biases[-1][batch] = self._memory_bias(motion, batch, frame, source[ix], ranges)
             memories.append(memory)
         memory = torch.cat(memories, dim=1)
         padding = (~mask[:, :-1]).repeat_interleave(self.memory_tokens, dim=1)
@@ -113,13 +162,18 @@ class UnalignedMemoryTemporal(nn.Module):
         has_history = mask[:, :-1].any(dim=1)
         memory = torch.cat((memory, memory.new_zeros(b, 1, memory.shape[-1])), dim=1)
         padding = torch.cat((padding, has_history[:, None]), dim=1)
+        bias = F.pad(torch.cat(biases, dim=-1), (0, 1)) if biases else None
         chunks = []
         for start in range(0, n, self.chunk_size):
             src = current[:, start:start + self.chunk_size]
             query0 = encoded[:, -1, start:start + self.chunk_size]
             query = query0
+            chunk_bias = None
+            if bias is not None:
+                indices = range_ids[:, start:start+self.chunk_size]
+                chunk_bias = bias.gather(1, indices[..., None].expand(-1, -1, bias.shape[-1]))
             for layer in self.layers:
-                query = layer(query, memory, padding)
+                query = layer(query, memory, padding, chunk_bias)
             gate = torch.sigmoid(self.gate(torch.cat((query0, query), dim=-1)))
             correction = self.max_correction * torch.tanh(self.output(gate * query))
             correction = correction * has_history[:, None, None]

@@ -7,11 +7,13 @@ from .learned_topk import masked_topk
 
 
 @torch.no_grad()
-def select_query_subset(selector, features, xyz, valid_mask, timestamps, point_valid_mask, query_ids):
+def select_query_subset(selector, features, xyz, valid_mask, timestamps, point_valid_mask, query_ids,
+                        motion=None):
     b, t, n, _ = features.shape
     if len(query_ids) != b:
         raise ValueError('One query index array per batch item required')
-    if selector.cache is not None:
+    rank = motion is not None and motion.ranking > 0
+    if selector.cache is not None and not rank:
         # Reuse existing full-query caches without changing their input/key or
         # source namespace. Fail on miss rather than silently rank all queries.
         if selector.cache.mode != 'read':
@@ -47,7 +49,7 @@ def select_query_subset(selector, features, xyz, valid_mask, timestamps, point_v
                     (policy['x_half_by_history'][t-2-frame], policy['y_half'], policy['z_half']), 64)
                 pool = np.where(good, candidates[pool]+frame*n, 0)
                 slots = slice(frame*8, (frame+1)*8)
-                if selector.method == 'distance':
+                if selector.method == 'distance' and not rank:
                     chosen[:, slots], chosen_valid[:, slots] = pool[:, :8], good[:, :8]
                     continue
                 delta_t = float(times[batch, frame]-times[batch, -1])
@@ -60,8 +62,11 @@ def select_query_subset(selector, features, xyz, valid_mask, timestamps, point_v
                     if not good[start:end].any():
                         continue
                     relative = history_xyz[ix]-xyz_t[batch, -1, q_t[start:end], None]
-                    score = selector.ranker(raw[batch, -1, q_t[start:end]], history[ix], relative,
-                                           raw.new_full((end-start,), delta_t))
+                    score = (-torch.linalg.vector_norm(relative, dim=-1) if selector.ranker is None
+                             else selector.ranker(raw[batch, -1, q_t[start:end]], history[ix], relative,
+                                                  raw.new_full((end-start,), delta_t)))
+                    if rank:
+                        score = score + motion.ranking * motion.score(batch, q_t[start:end], ix)
                     order, valid = masked_topk(score, valid, 8)
                     chosen[start:end, slots] = ix.gather(-1, order).cpu().numpy()
                     chosen_valid[start:end, slots] = valid.cpu().numpy()

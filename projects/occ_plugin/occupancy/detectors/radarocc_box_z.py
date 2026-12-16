@@ -73,6 +73,10 @@ class RadarOccBoxZ(RadarOcc_small):
         device = features.device
         pairs = {key: value[0].to(device=device, dtype=torch.bool if key == 'matched' else torch.float32)
                  for key, value in self._box_pairs.items()}
+        if self.box_z_fusion.guidance:
+            # Keep epoch timestamps in FP64 until the interval is computed.
+            pairs['timestamps'] = kwargs['temporal_timestamps']
+            pairs['valid_frames'] = kwargs['temporal_valid_mask']
         with torch.autocast(device_type=device.type, enabled=False):
             fused = self.box_z_fusion(features.float(), coords, pairs)
         self._prepared_box_z = (fused, prepared[-1][1], prepared[-1][2])

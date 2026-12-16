@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 from .core.ego_alignment import RadarBinGeometry, align_to_current
+from .core.doppler_guidance import build_guidance
 from .debug.temporal_recorder import TemporalRecorder
 from .fusion.local_attention import LocalTemporalAttention
 from .fusion.ra_adta import RangeAwareDeformableTemporalAttention
@@ -37,12 +38,16 @@ class TemporalPlugin(nn.Module):
         attention=None,
         power_mask=None,
         query_budget=None,
+        doppler_guidance=None,
     ):
         super().__init__()
         self.mode = str(mode).lower()
         self.position = str(position).upper()
         self.alignment_cfg = dict(alignment or {})
         self.geometry = None
+        self.guidance = build_guidance(doppler_guidance)
+        if self.guidance and self.mode == 'identity':
+            raise ValueError('Doppler guidance requires temporal fusion')
         self.query_budget = None
         if query_budget is not None:
             from .core.query_budget import TemporalQueryBudget
@@ -172,6 +177,9 @@ class TemporalPlugin(nn.Module):
                 if frame_offsets is None:
                     raise ValueError(f'{self.mode} requires relative frame_offsets')
                 selection_args = {}
+                if self.guidance:
+                    selection_args['motion'] = self.guidance.prepare(
+                        features, coords[..., 0], self.geometry.bins[0], timestamps, mask)
                 if self.mode == 'ego_attention' and self.fusion.selector is not None:
                     selection_args['timestamps'] = cpu_array(timestamps)
                 if self.query_budget is not None:

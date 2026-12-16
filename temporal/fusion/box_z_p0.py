@@ -7,6 +7,8 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from ..core.doppler_guidance import build_guidance
+from ..core.doppler_box import SparseScoreGrid
 
 
 def normalize_descriptor(raw):
@@ -78,8 +80,11 @@ def map_coordinates(points, current, history, mode, alpha=None, beta=None, sampl
 class BoxZP0Fusion(nn.Module):
     def __init__(self, bins, mode='Z1', dim=64, heads=4, samples=8, chunk_size=2048,
                  lambda_scale=.001, lambda_shift=.001, min_interp_weight=1e-4, enabled=True,
-                 coordinate_convention='legacy_positive_v1'):
+                 coordinate_convention='legacy_positive_v1', doppler_guidance=None):
         super().__init__()
+        self.guidance = build_guidance(doppler_guidance)
+        if self.guidance and self.guidance.ranking:
+            raise ValueError('Apply box ranking in DopplerBoxDataset before sampling')
         if mode not in ('Z0', 'Z1', 'Z2', 'Z3') or dim % heads or min(samples, chunk_size) < 1:
             raise ValueError('Invalid Z ablation settings')
         self.mode, self.dim, self.heads = mode, dim, heads
@@ -152,17 +157,24 @@ class BoxZP0Fusion(nn.Module):
                 owner[(owner < 0) & inside & matched[i].any()] = i
         selected = torch.where(owner >= 0)[0]
         normalized = normalize_descriptor(features)
-        grids = []
+        grids, score_grids = [], []
+        motion = None
         if len(selected):
+            shape = tuple(len(b) for b in self.bins)
+            if self.guidance:
+                motion = self.guidance.prepare(features[None], coords[None, ..., 0], self.range_bins,
+                                               pairs['timestamps'], pairs['valid_frames'])
             for j in range(3):
-                grids.append(scatter_field(normalized[2-j], coords[2-j], tuple(len(b) for b in self.bins)))
+                grids.append(scatter_field(normalized[2-j], coords[2-j], shape))
+                if motion is not None:
+                    score_grids.append(SparseScoreGrid(coords[2-j], shape, 2-j))
         result = ft.clone()+anchor
         valid_samples = attempted = valid_tokens = used_queries = 0
         gate_sum = correction_sum = 0.
         for start in range(0, len(selected), self.chunk_size):
             ids = selected[start:start+self.chunk_size]; box_ids = owner[ids]
             points, fquery = xyz[ids], normalized[-1, ids]
-            tokens, masks = [], []
+            tokens, masks, biases = [], [], []
             for j in range(3):
                 hb = history[box_ids, j]
                 mapped = map_coordinates(points, current[box_ids], hb, self.mode,
@@ -174,6 +186,10 @@ class BoxZP0Fusion(nn.Module):
                                                    self.azimuth_sign, self.elevation_sign)
                 exists = matched[box_ids, j, None]
                 valid = valid & inside & exists
+                if motion is not None:
+                    grid, _ = physical_grid(local, self.bins, self.azimuth_sign, self.elevation_sign)
+                    score = score_grids[j].sample(motion, ids, grid, self.min_interp_weight)
+                    biases.append((score*valid).sum(1)/valid.sum(1).clamp_min(1))
                 attempted += int(exists.expand_as(valid).sum()); valid_samples += int(valid.sum())
                 tokens.append((values*valid[..., None]).sum(1)/valid.sum(1).clamp_min(1)[:, None])
                 masks.append(valid.any(1))
@@ -182,6 +198,8 @@ class BoxZP0Fusion(nn.Module):
             k = self.k(tokens).reshape(-1, 3, self.heads, self.dim//self.heads)
             v = self.v(tokens).reshape_as(k)
             scores = (q[:, None]*k).sum(-1)/math.sqrt(self.dim//self.heads)+self.time_bias.weight
+            if motion is not None:
+                scores = scores + motion.attention * torch.stack(biases, 1)[..., None]
             weights = scores.masked_fill(~mask[..., None], -1e9).softmax(1)*mask[..., None]
             weights = weights/weights.sum(1, keepdim=True).clamp_min(1e-9)
             mixed = (weights[..., None]*v).sum(1).flatten(1)

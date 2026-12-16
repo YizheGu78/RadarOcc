@@ -170,9 +170,10 @@ class BoxTopKSelector(nn.Module):
         return self
 
     @torch.no_grad()
-    def forward(self, features, xyz, valid_mask, timestamps=None, point_valid_mask=None):
-        if self.cache is None:
-            return self._select_online(features, xyz, valid_mask, timestamps, point_valid_mask)
+    def forward(self, features, xyz, valid_mask, timestamps=None, point_valid_mask=None, motion=None):
+        # A changes the selected IDs and depends on original (unwarped) ranges.
+        if self.cache is None or (motion is not None and motion.ranking):
+            return self._select_online(features, xyz, valid_mask, timestamps, point_valid_mask, motion)
         b, t, n, c = features.shape
         if c != 8 or np.shape(xyz) != (b, t, n, 3) or t < 2:
             raise ValueError('Selection cache expects P1 [B,T,N,8] and T>=2')
@@ -195,7 +196,7 @@ class BoxTopKSelector(nn.Module):
         return np.concatenate(indices), np.concatenate(masks)
 
     @torch.no_grad()
-    def _select_online(self, features, xyz, valid_mask, timestamps=None, point_valid_mask=None):
+    def _select_online(self, features, xyz, valid_mask, timestamps=None, point_valid_mask=None, motion=None):
         b, t, n, _ = features.shape
         if features.shape[-1] != 8 or np.shape(xyz) != (b, t, n, 3):
             raise ValueError('Expected matching [B,T,N,8] descriptors and [B,T,N,3] XYZ')
@@ -205,7 +206,8 @@ class BoxTopKSelector(nn.Module):
             policy['candidate_k'], point_valid_mask)
         chosen = np.zeros((b, n, (t-1)*8), dtype=np.int64)
         chosen_valid = np.zeros_like(chosen, dtype=bool)
-        if self.method == 'distance':
+        rank = motion is not None and motion.ranking > 0
+        if self.method == 'distance' and not rank:
             for frame in range(t-1):
                 chosen[..., frame*8:(frame+1)*8] = pool[..., frame*64:frame*64+8]
                 chosen_valid[..., frame*8:(frame+1)*8] = good[..., frame*64:frame*64+8]
@@ -236,8 +238,11 @@ class BoxTopKSelector(nn.Module):
                         ix = torch.as_tensor(pool[batch, start:end, frame*64:(frame+1)*64], device=device)
                         mask = torch.as_tensor(good[batch, start:end, frame*64:(frame+1)*64], device=device)
                         relative = history_xyz[ix] - coordinates[batch, -1, start:end, None]
-                        scores = self.ranker(raw[batch, -1, start:end], history[ix], relative,
-                                             raw.new_full((end-start,), delta_t))
+                        scores = (-torch.linalg.vector_norm(relative, dim=-1) if self.ranker is None
+                                  else self.ranker(raw[batch, -1, start:end], history[ix], relative,
+                                                   raw.new_full((end-start,), delta_t)))
+                        if rank:
+                            scores = scores + motion.ranking * motion.score(batch, slice(start, end), ix)
                         order, valid = masked_topk(scores, mask, 8)
                         chosen[batch, start:end, frame*8:(frame+1)*8] = ix.gather(-1, order).cpu().numpy()
                         chosen_valid[batch, start:end, frame*8:(frame+1)*8] = valid.cpu().numpy()
