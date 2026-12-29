@@ -234,3 +234,31 @@ class CartesianFrameOptimizerHook(CartesianClipOptimizerHook):
     def after_train_epoch(self, runner):
         super().after_train_epoch(runner)
         self._model(runner).clear_cartesian_cache()
+
+
+@HOOKS.register_module()
+class CartesianSlidingAccumOptimizerHook(CartesianFrameOptimizerHook):
+    """Average consecutive frames while keeping sliding history across updates."""
+    def __init__(self, accumulation_steps=8, **kwargs):
+        super().__init__(**kwargs)
+        if int(accumulation_steps) != accumulation_steps or accumulation_steps < 1:
+            raise ValueError('accumulation_steps must be a positive integer')
+        self.accumulation_steps = int(accumulation_steps)
+
+    def after_train_iter(self, runner):
+        length, position = self._clip['length'], self._clip['position']
+        start = position // self.accumulation_steps * self.accumulation_steps
+        count = min(self.accumulation_steps, length-start)
+        loss = runner.outputs['loss']/count
+        if not torch.isfinite(loss.detach()):
+            raise FloatingPointError('Nonfinite Cartesian accumulated loss')
+        loss.backward()
+        if position+1 == start+count:
+            if self.grad_clip is not None:
+                norm = self.clip_grads(runner.model.parameters())
+                if norm is not None:
+                    runner.log_buffer.update({'grad_norm':float(norm)}, runner.outputs['num_samples'])
+            runner.optimizer.step()
+            runner.optimizer.zero_grad(set_to_none=True)
+        self._active = (None if position+1 == length else
+                        (tuple(self._clip['token']), length, position+1))

@@ -349,6 +349,49 @@ class CartesianClipTest(unittest.TestCase):
         hook.after_train_epoch(runner)
         self.assertEqual(model.clears,clears+1)
 
+    def test_sliding_accum_hook_averages_tail_clips_once_and_preserves_cache(self):
+        from temporal.cartesian.training import CartesianSlidingAccumOptimizerHook
+        class Model(nn.Module):
+            cache_mode='sliding';detach_history=True
+            def __init__(self):
+                super().__init__();self.weight=nn.Parameter(torch.tensor(.5));self.clears=0
+            def clear_cartesian_cache(self):self.clears+=1
+        for steps in (1,8):
+            model=Model();reference=Model()
+            opt=torch.optim.SGD(model.parameters(),lr=.01)
+            refopt=torch.optim.SGD(reference.parameters(),lr=.01)
+            runner=SimpleNamespace(model=model,optimizer=opt,
+                log_buffer=SimpleNamespace(update=lambda *a,**kw:None))
+            hook=CartesianSlidingAccumOptimizerHook(accumulation_steps=steps,
+                                                   grad_clip=dict(max_norm=.3,norm_type=2))
+            hook.before_run(runner);hook.before_train_epoch(runner)
+            for token,length in enumerate((19,3)):
+                for i in range(length):
+                    runner.data_batch=dict(cartesian_meta=[dict(
+                        clip=dict(token=(0,token),position=i,length=length))])
+                    hook.before_train_iter(runner)
+                    clears=model.clears
+                    runner.outputs=dict(loss=(model.weight*(i+1)-1).square(),num_samples=1)
+                    boundary=(i+1)%steps==0 or i+1==length
+                    with patch.object(hook,'clip_grads',wraps=hook.clip_grads) as clip_call:
+                        hook.after_train_iter(runner)
+                        self.assertEqual(clip_call.call_count,int(boundary))
+                    if boundary:
+                        start=i//steps*steps
+                        refopt.zero_grad()
+                        torch.stack([(reference.weight*(j+1)-1).square()
+                                     for j in range(start,i+1)]).mean().backward()
+                        nn.utils.clip_grad_norm_(reference.parameters(),.3)
+                        refopt.step()
+                        self.assertIsNone(model.weight.grad)
+                    torch.testing.assert_close(model.weight,reference.weight)
+                    self.assertEqual(model.clears,clears)
+            hook.after_train_epoch(runner)
+            self.assertEqual(model.clears,clears+1)
+        for value in (0,-1,1.5):
+            with self.assertRaises(ValueError):
+                CartesianSlidingAccumOptimizerHook(accumulation_steps=value)
+
     def test_actual_configs_registry_and_none_state_dictionary(self):
         from mmcv import Config
         import temporal.experiments_v2.plugin
@@ -372,6 +415,15 @@ class CartesianClipTest(unittest.TestCase):
         from mmcv.utils import build_from_cfg
         self.assertEqual(type(build_from_cfg(sliding.optimizer_config,HOOKS)).__name__,
                          'CartesianFrameOptimizerHook')
+        combined=Config.fromfile(str(root/'temporal/experiments_v2/configs/cartesian_knn_sliding_accum8_full.py'))
+        self.assertEqual(combined.runner.max_epochs,10)
+        self.assertEqual(combined.optimizer_config.accumulation_steps,8)
+        self.assertEqual(combined.model.cartesian_temporal_cfg.cache_mode,'sliding')
+        self.assertTrue(combined.model.cartesian_temporal_cfg.detach_history)
+        self.assertTrue(combined.data.shuffler_sampler.whole_sequence)
+        self.assertNotIn(combined.work_dir,(detached.work_dir,sliding.work_dir))
+        self.assertEqual(type(build_from_cfg(combined.optimizer_config,HOOKS)).__name__,
+                         'CartesianSlidingAccumOptimizerHook')
         enabled=build_model(cfg.model)
         self.assertTrue(enabled.training)
         self.assertTrue(enabled.cartesian_fusion.training)

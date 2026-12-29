@@ -57,6 +57,7 @@ class LocalTemporalAttention(nn.Module):
         self.time_scale = time_scale_frames
         self.max_correction = max_log_correction
         self.selector = None
+        self.association_recorder = None
         if selection is not None:
             from ..core.learned_topk import BoxTopKSelector
             self.selector = BoxTopKSelector(**dict(selection))
@@ -163,6 +164,9 @@ class LocalTemporalAttention(nn.Module):
                 bias = (motion.attention * motion.score(batch, qids, ix)
                         if motion is not None and motion.attention else None)
                 weights = self.attention_weights(logits, good, bias)
+                if self.association_recorder is not None and not self.training:
+                    off = self.attention_weights(logits, good) if bias is not None else None
+                    self.association_recorder.capture(ix, good, weights, off)
                 mixed = (weights[..., None] * value).sum(dim=1).flatten(1)
                 correction = self.max_correction * torch.tanh(self.output(mixed))
                 correction = correction * good.any(dim=1, keepdim=True)

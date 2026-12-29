@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>P0 · Doppler 如何改变时序关联</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#152e3b;font:15px/1.6 system-ui,sans-serif}
+main{width:min(1160px,97%);margin:28px auto}h1,h2,h3,p{margin:0 0 .65em}h1{font-size:clamp(23px,3vw,34px);line-height:1.28}
+h2{font-size:20px}h3{font-size:16px}p,small{color:#506677}section,details{background:#fff;margin:14px 0;padding:20px;border:1px solid #dce5eb;border-radius:12px}
+section section{margin:0;padding:14px;min-width:0}button,select{font:inherit;border:1px solid #c9d6dd;background:white;color:#163f68;padding:5px 10px;border-radius:6px;max-width:100%}
+button,summary,select{cursor:pointer}button:hover,button:focus{background:#e8f0fb}
+label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}input{accent-color:#365db1}input[type=range]{width:min(65%,320px);cursor:pointer}
+output{font-variant-numeric:tabular-nums;font-weight:bold}.row{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}summary{font-weight:bold;color:#254d79}img{width:100%;display:block;max-width:1020px;margin:12px auto 0}
+.scroller{overflow:auto;max-height:460px}table{border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap;width:100%;font-size:13px;text-align:right}
+th,td{border-bottom:1px solid #e6ecf0;padding:6px 7px}th{position:sticky;top:0;background:#f0f5f8;color:#395471;z-index:1}
+td:first-child,th:first-child{text-align:left}tbody tr:hover{background:#eff4f9}.same,.other{font-weight:600}.same{color:#007268}.other{color:#b24b1c}
+.pos{color:#006e63}.neg{color:#a63b17}.focus{background:#eff5fa;padding:10px 12px;margin:12px 0;border-radius:6px;font-size:16px;font-weight:650;font-variant-numeric:tabular-nums}
+.kicker{letter-spacing:.13em;color:#365db1;font-size:12px;font-weight:700;margin-bottom:6px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}section,details{padding:12px}section section{padding:9px}td,th{padding:5px}}
+</style>
+<main>
+<div class="kicker">RADAROCC &nbsp; / &nbsp; P0 &nbsp; / &nbsp; FROZEN REPLAY</div>
+<h1>Doppler 把哪些历史点带进了当前帧？</h1>
+<p id="scope"></p>
+<section>
+<h2>总体结果</h2>
+<p>所有模型都保留原始 8 通道。表中变化量均相对于关闭显式引导，正值表示更多同一目标框 ID 的点或权重。打乱对照只交换同帧、同距离格内的历史 Doppler 峰组及其功率。</p>
+<div class="scroller"><table>
+<thead><tr><th>方法</th><th>A 换点比例</th><th>A 同 ID 比例变化</th><th>打乱 A</th><th>B 转移权重</th><th>B 同 ID 权重变化</th><th>打乱 B</th></tr></thead>
+<tbody id="overall"></tbody></table></div>
+<small>换点比例按查询与历史帧组合统计，B 按查询统计。pp 表示百分点。GT 框只用于离线评分，框 ID 一致无法保证对应同一散射点。</small>
+</section>
+<section>
+<h2>逐点回放</h2>
+<p>每种方法各取一例同 ID 点数与权重都增加、都减少的查询。案例按默认强度筛选，下面的滑块只更新当前案例的表格。所有静态图和总体统计保持原始设置。</p>
+<div class="row"><label>案例 <select id="example"></select></label><button id="off">关闭两项</button><button id="reset">恢复实验值</button></div>
+<p id="context"></p>
+<div class="grid">
+<section>
+<h3>A · 重排 t−1 空间候选</h3>
+<label>λA <input id="la" type="range" min="0" max="1.5" step="0.01"><output id="aval"></output></label>
+<div class="focus" id="ametric"></div>
+<p>新得分 = 原始得分 + λA × S。点按新名次排列。S 越大，三峰测量与距离差推算的径向速度越相容。</p>
+<div class="row"><label><input id="all" type="checkbox">显示全部候选</label><label><input id="physics" type="checkbox">显示三峰周期残差</label></div>
+<div class="scroller"><table><thead id="arow"></thead><tbody id="a"></tbody></table></div>
+<small>距离是自车对齐后的三维距离。各峰的绝对周期残差单位为 m/s，按其功率加权计算高斯分数。</small>
+</section>
+<section>
+<h3>B · 固定原始 24 点，逐头重算注意力</h3>
+<label>λB <input id="lb" type="range" min="0" max="1.5" step="0.01"><output id="bval"></output></label>
+<div class="focus" id="bmetric"></div>
+<p>每个头用 exp(λB × S) 乘以原权重，在三个历史帧内联合归一化，再对四个头取平均。λA 不参与右表计算。</p>
+<div class="row"><label>显示 <select id="lag"><option value="0">全部帧</option><option value="1">t−1</option><option value="2">t−2</option><option value="3">t−3</option></select></label></div>
+<div class="scroller"><table><thead><tr><th>历史点</th><th>归属</th><th>S</th><th>原始</th><th>加 B</th><th>变化</th></tr></thead><tbody id="b"></tbody></table></div>
+<small>切换历史帧只过滤显示行。上方同 ID 权重始终在全部 24 个点上求和。</small>
+</section>
+</div>
+</section>
+<div id="figures"></div>
+<p>每个场景只用有三帧连续历史的查询，且目标在三帧都有可标注回波。只用一次固定种子的打乱。冻结模型回放回答关联机制问题，无法衡量重训练后的 occupancy 收益。</p>
+</main>
+<script>
+const data = __PAYLOAD__;
+const $ = id => document.getElementById(id);
+const models = {knn:'KNN', learned_knn:'Learned KNN'};
+const pct = n => (n*100).toFixed(2)+'%';
+const pp = n => (n>0?'+':'')+(100*n).toFixed(3)+' pp';
+const cell = n => '<td class="'+(n>0?'pos':'neg')+'">'+pp(n)+'</td>';
+const tag = yes => yes?'<td class="same">同 ID</td>':'<td class="other">其他</td>';
+function evaluate(c, a, b) {
+  const p=c.pool,w=c.attention,score=p.score.map((x,i)=>x+a*p.consistency[i]);
+  const ids=score.map((_,i)=>i).sort((i,j)=>score[j]-score[i]||i-j);
+  const original=p.score.map((_,i)=>i).sort((i,j)=>p.score[j]-p.score[i]||i-j);
+  // A spherical search retains the tree's order in the absence of guidance.
+  if(c.method==='knn') original.sort((i,j)=>i-j);
+  if(a===0) ids.splice(0,ids.length,...original);
+  const chosen=ids.slice(0,8), hits=arr=>arr.filter(i=>p.same[i]).length;
+  const gain=w.consistency.map(s=>Math.exp(b*s));
+  const heads=w.original_heads[0].length;
+  const norm=Array.from({length:heads},(_,h)=>w.original_heads.reduce((sum,v,i)=>sum+v[h]*gain[i],0));
+  const weight=w.original_heads.map((v,i)=>v.reduce((sum,x,h)=>sum+x*gain[i]/norm[h],0)/heads);
+  const mass=arr=>arr.reduce((sum,v,i)=>sum+(w.same[i]?v:0),0);
+  return {ids,chosen,original,weight,prev:hits(p.original),now:hits(chosen),m0:mass(w.original),m1:mass(weight)};
+}
+function update() {
+  const c=data.cases[$('example').value],p=c.pool,w=c.attention,a=+$('la').value,b=+$('lb').value;
+  const x=evaluate(c,a,b);
+  $('aval').value=a.toFixed(2);$('bval').value=b.toFixed(2);
+  $('context').textContent='场景 '+c.scene+'　当前帧序号 '+c.order+'　查询点 '+c.query+'　t−1 候选数 '+p.id.length+'　绿色表示同一目标框 ID，橙色表示其他目标或背景。';
+  $('ametric').textContent='同 ID 点数　'+x.prev+'/8 → '+x.now+'/8　 换入 '+x.chosen.filter(i=>!p.original.includes(i)).length+' 点';
+  $('bmetric').textContent='同 ID 权重　'+pct(x.m0)+' → '+pct(x.m1)+'　'+pp(x.m1-x.m0);
+  const phys=$('physics').checked;
+  $('arow').innerHTML='<tr><th>点 ID</th><th>归属</th><th>距离</th><th>S</th><th>名次</th><th>变化</th>'+(phys?'<th>推算速度</th><th>三峰绝对残差</th><th>三峰功率占比</th>':'')+'</tr>';
+  $('a').innerHTML=x.ids.map((i,j)=>{
+    const was=p.original.includes(i),now=j<8;
+    if(!$('all').checked&&!was&&!now)return '';
+    const action=was?(now?'保留':'移出'):(now?'换入':'—');
+    const extra=phys?'<td>'+p.radial[i].toFixed(2)+'</td><td>'+p.errors[i].map(v=>v.toFixed(2)).join(' / ')+'</td><td>'+p.peak_weights[i].map(v=>v.toFixed(2)).join(' / ')+'</td>':'';
+    return '<tr><td>'+p.id[i]+'</td>'+tag(p.same[i])+'<td>'+Math.hypot(...p.relative[i]).toFixed(2)+' m</td><td>'+p.consistency[i].toFixed(3)+'</td><td>'+(x.original.indexOf(i)+1)+' → '+(j+1)+'</td><td>'+action+'</td>'+extra+'</tr>';
+  }).join('');
+  $('b').innerHTML=x.weight.map((v,i)=>{
+    const lag=3-Math.floor(i/8);
+    if(+$('lag').value && lag!==+$('lag').value)return '';
+    return '<tr><td>t−'+lag+' · '+w.id[i]+'</td>'+tag(w.same[i])+'<td>'+w.consistency[i].toFixed(3)+'</td><td>'+pct(w.original[i])+'</td><td>'+pct(v)+'</td>'+cell(v-w.original[i])+'</tr>';
+  }).join('');
+}
+function reset(v){for(const id of ['la','lb']){$(id).max=Math.max(1.5,v);$(id).value=v}update()}
+const report=data.report, stats=report.summary, cov=report.coverage;
+$('scope').textContent=report.scenes.length+' 个场景　/　'+cov.scored_frames+' 个可评分当前帧　/　'+cov.eligible_queries.toLocaleString('zh-CN')+' 个合格查询点　/　固定权重　/　λA = λB = '+report.settings.strength+'　/　σ = '+report.settings.sigma+' m/s';
+for(const [m,title] of Object.entries(models)){
+  const a=stats[m+'/A'],b=stats[m+'/B'];
+  $('overall').insertAdjacentHTML('beforeend','<tr><td>'+title+'</td><td>'+pct(a.changed)+'</td>'+cell(a.real-a.off)+cell(a.shuffle-a.off)+'<td>'+pct(b.tv)+'</td>'+cell(b.real-b.off)+cell(b.shuffle-b.off)+'</tr>');
+  for(const key of ['gain','loss']){
+    const name=m+'_'+key,c=data.cases[name];
+    if(!c)continue;
+    c.method=m;
+    $('example').add(new Option(title+' · '+(key==='gain'?'增加':'减少')+' · 帧 '+c.order,name));
+  }
+}
+if($('example').options.length){
+  for(const id of ['example','all','physics','la','lb','lag'])$(id).addEventListener('input',update);
+  $('off').onclick=()=>reset(0);$('reset').onclick=()=>reset(report.settings.strength);
+  reset(report.settings.strength);
+}else{$('example').closest('section').hidden=true}
+for(const [label,source] of Object.entries(data.figures)){
+  const panel=document.createElement('details'),head=document.createElement('summary'),img=new Image();
+  panel.open=label.startsWith('01');head.textContent=label;img.alt=label;img.src=source;
+  panel.append(head,img);$('figures').append(panel);
+}
+</script>
+</html>

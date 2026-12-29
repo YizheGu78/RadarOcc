@@ -116,3 +116,22 @@ python "$DG" collect
 - [运行入口](../../tools/temporal/run_p0_doppler.py)按需展开配置到 `outputs/geometry_v2/projection_fixed_20261112/doppler_p0/<协议>/configs/`。同级目录下有 `cpu_check/`、独立验证的 `val/` 和训练日志汇总 `summary.csv`。
 - 权重和日志目录为 `work_dirs/geometry_v2/projection_fixed_20261112/doppler_p0/<协议>/<模型>_<组别>/`。先前 15 轮的单帧、KNN 或 Prior Box 结果不能充当全量 6 轮的 Original。
 - CUDA smoke 报告保存在 `outputs/geometry_v2/projection_fixed_20261112/model_smoke/doppler_p0/<协议>/`。离线诊断和 CPU 初始化检查都不产生整网 IoU。
+
+### KNN 验证时统计跨帧关联
+
+在项目根目录执行以下命令，串行验证四个最佳 checkpoint，无需训练。
+
+```bash
+source use_radarocc5060.sh
+python tools/temporal/run_p0_doppler.py val --models knn --associations --use-knn-full
+```
+
+`--use-knn-full` 明确指定 Original 使用已有的 15 轮 `knn_full`，仅供参考。若已另训同协议的 Original，去掉该参数。只比较 B 与 A+B 时使用 `val --models knn --arms b ab --associations`。也可在单卡 `tools/test.py ... --eval occupancy` 后加 `--association-json <路径>.json`。仅支持 batch=1 的四帧稠密 Standard KNN，训练和默认验证不收集。
+
+`outputs/geometry_v2/projection_fixed_20261112/doppler_p0/full6/val/` 下的 `*_associations.csv` 和同名 JSON 含 near/mid/far/full × t-3/t-2/t-1/all 共 16 行。JSON 还记录 checkpoint、标注文件、覆盖帧和查询数。使用小数比例，乘 100 转为百分比或百分点。空分母留空。
+
+- 推理结束后按实际输入的 `temporal_indices` 查各帧的 `occ_frame_idx`。在每帧原始 LiDAR 坐标下判定框归属，以同场景 Tracking ID 判断同目标。当前 Query 按占用评估的嵌套矩形差集分区，Z 为 [-2.6, 3)。
+- 仅统计连续完整窗口中唯一归属前景框、三帧均有同 ID 无歧义回波的 Query。无有效邻居或有歧义邻居的 Query 排除并单列。该限制只影响关联诊断，整网 IoU 仍使用全部验证帧。
+- `same_rate` 为同目标邻居数占有效邻居数的比例。
+- `same_attention` 为同目标邻居获得的注意力总和，按头和 Query 取平均。三帧联合 softmax，分帧贡献之和等于 all。
+- `delta_false` 仅在 B 和 A+B 中计算。固定模型和邻居，比较开启与关闭 B 偏置时非同目标注意力的差值。正值表示 B 增加了这部分权重。非同目标包含框外点，可能涉及未标注目标。

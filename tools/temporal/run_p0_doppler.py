@@ -168,8 +168,17 @@ def main():
     parser.add_argument('--bin-shift', type=int, choices=[0, 32], default=32)
     parser.add_argument('--index', type=int, default=10, help='Sample for CPU or CUDA checks')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--associations', action='store_true',
+                        help='Also measure object associations during KNN validation')
+    parser.add_argument('--use-knn-full', action='store_true',
+                        help='Use the archived 15-epoch knn_full for the original arm')
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.associations and (args.action != 'val' or args.models != ['knn']):
+        parser.error('--associations requires val --models knn')
+    if args.use_knn_full and (not args.associations or args.protocol != 'full6'
+                              or (args.arms and 'original' not in args.arms)):
+        parser.error('--use-knn-full requires full6 KNN associations including original')
     if args.action in ('train', 'resume', 'val', 'smoke') and not (args.models or args.all):
         parser.error('Choose --models or --all')
     cells = [(m, a) for m in args.models or BASES for a in args.arms or MATRIX[m]]
@@ -218,6 +227,10 @@ def main():
             continue
         if args.action in ('resume', 'val'):
             config = work/config.name  # use the saved training configuration
+            if args.use_knn_full and key == 'knn_original':
+                key = 'knn_full'
+                work = Path(WORK)/key
+                config = work/'knn.py'
             if not args.dry_run and not config.is_file():
                 raise FileNotFoundError(config)
         if args.action == 'val':
@@ -227,6 +240,8 @@ def main():
             checkpoint = best[0] if best else work/'best_SSC_mean_epoch_*.pth'
             cmd = [sys.executable, 'tools/test.py', str(config), str(checkpoint), '--eval', 'occupancy',
                    '--seed', '42', '--metrics-json', str(out/'val'/(key+'.json'))]
+            if args.associations:
+                cmd += ['--association-json', str(out/'val'/(key+'_associations.json'))]
         else:
             cmd = ['bash', 'tools/dist_train.sh', str(config), '1', '--seed', '42']
             if args.action == 'resume':

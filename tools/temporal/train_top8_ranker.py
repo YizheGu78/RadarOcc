@@ -58,20 +58,23 @@ def ranker_memberships(points, frame_boxes, frame_ids):
     return labels
 
 
+def load_box_annotation(path, index):
+    geometry = np.load(path/f'bbox{index}.npy', allow_pickle=False).reshape(-1, 7)
+    ids = np.load(path/f'bbox_token{index}.npy', allow_pickle=False).reshape(-1).astype(str)
+    categories = np.load(path/f'object_category{index}.npy', allow_pickle=False).reshape(-1)
+    if not (len(geometry) == len(ids) == len(categories)):
+        raise ValueError(f'Inconsistent bbox/ID/category lengths: {path} index={index}')
+    if not np.isfinite(geometry).all() or np.any(geometry[:, 3:6] <= 0):
+        raise ValueError(f'Invalid box geometry: {path} index={index}')
+    return geometry, ids, categories
+
+
 class RankerDataset(Dataset):
     @lru_cache(maxsize=32)
     def annotation(self, order):
         info = self.by_order[order]
         path = self.args.bbox_root / str(self.args.scene) / 'bbox'
-        index = int(info['occ_frame_idx'])
-        geometry = np.load(path/f'bbox{index}.npy', allow_pickle=False).reshape(-1, 7)
-        ids = np.load(path/f'bbox_token{index}.npy', allow_pickle=False).reshape(-1).astype(str)
-        categories = np.load(path/f'object_category{index}.npy', allow_pickle=False).reshape(-1)
-        if not (len(geometry) == len(ids) == len(categories)):
-            raise ValueError(f'Inconsistent bbox/ID/category lengths: scene={self.args.scene} order={order}')
-        if not np.isfinite(geometry).all() or np.any(geometry[:, 3:6] <= 0):
-            raise ValueError(f'Invalid box geometry: scene={self.args.scene} order={order}')
-        return geometry, ids, categories
+        return load_box_annotation(path, int(info['occ_frame_idx']))
 
 
 def prepare(args):

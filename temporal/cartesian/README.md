@@ -87,6 +87,25 @@ bash tools/dist_train.sh \
 
 滑动训练日志中，预热后应看到`cart_prefix_forwards=1`、`cart_cache_hits=3`；正常更新后`cart_stale_cache_hits=3`、`cart_cache_max_age_updates`最多3。计数反映前端参数版本变化，而不是将特征滞后误当成缓存错误。验证时权重固定，不继承训练缓存；两个配置的验证算法相同。
 
+## 滑动窗口与每8帧累积更新（全量10轮）
+
+新配置 [cartesian_knn_sliding_accum8_full.py](../experiments_v2/configs/cartesian_knn_sliding_accum8_full.py) 与前两组配置位于同一目录。沿用滑动窗口的整序列采样、最近3帧缓存和历史前端梯度截断。每帧立即反传，累计8个监督帧的平均梯度后裁剪并更新一次参数，随后清空梯度并保留历史特征缓存。连续序列尾部不足8帧时按实际帧数平均并更新，梯度不跨序列累积。
+
+| 配置 | 更新频率 | 更新后缓存 | 默认轮数 |
+|---|---|---|---|
+| `cartesian_knn_detached_full.py` | 每个最多8帧的片段一次 | 清空 | 6 |
+| `cartesian_knn_sliding_full.py` | 每帧一次 | 保留 | 6 |
+| `cartesian_knn_sliding_accum8_full.py` | 每8帧一次，尾部单独更新 | 保留 | 10 |
+
+```bash
+source use_radarocc5060.sh
+bash tools/dist_train.sh \
+  temporal/experiments_v2/configs/cartesian_knn_sliding_accum8_full.py \
+  1 --seed 42
+```
+
+输出目录为 `work_dirs/geometry_v2/projection_fixed_20261112/cartesian_knn_sliding_accum8_full_10ep/`。默认从头训练，沿用原学习率和调度。正常连续训练时，跨更新复用的历史最多滞后一次参数更新，更新后的前三帧逐步替换旧缓存。场景、连续序列、epoch和训练验证切换等边界仍清空缓存。做方案对比时应统一训练轮数，并记录更新次数和实际耗时。每帧仍有完整前向和反向，减少更新次数的实际加速需要实测。
+
 ## 检查和训练
 
 ```bash

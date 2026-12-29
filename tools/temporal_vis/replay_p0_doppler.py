@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from temporal.core.box_candidates import box_candidates
 from temporal.core.doppler_guidance import DopplerGuidance
+from temporal.core.ego_alignment import align_to_current
 from temporal.core.learned_topk import masked_topk
 from temporal.experiments_v2.registry import CONVENTION, RANKER, RUN_OUT, VAL20, WORK
 from temporal.fusion.local_attention import LocalTemporalAttention
@@ -32,7 +33,11 @@ def load_model(method, path):
     # trusted training outputs, with full optimizer and config metadata.
     ck = torch.load(path, map_location='cpu', mmap=True, weights_only=False)
     cfg = ck['meta']['config']
-    if CONVENTION not in cfg or "mode='ego_attention'" not in cfg:
+    required = [CONVENTION, "mode='ego_attention'", 'neighbors_per_frame=8',
+                'radius_m=2.0', 'time_scale_frames=3.0', 'num_heads=4']
+    if method == 'learned_knn':
+        required += ['x_half_by_history=[4.0,6.0,8.0]', 'y_half=1.5', 'z_half=1.0']
+    if any(field not in ''.join(cfg.split()) for field in required):
         raise ValueError(f'Expected a physical-v2 local attention checkpoint at {path}')
     options = dict(search_k=64) if method == 'knn' else dict(
         selection=dict(checkpoint=RANKER, coordinate_convention=CONVENTION))
@@ -70,7 +75,7 @@ def spatial_pool(model, current, previous, query, aligned, dt, lag):
     return torch.from_numpy(ix), torch.from_numpy(valid), score
 
 
-def attention(model, raw, xyz, q, ids, valid, signals):
+def attention(model, raw, xyz, q, ids, valid, signals, per_head=False):
     """Input encoder is pointwise, so no need to evaluate the other 43k queries."""
     def encode(x):
         return model.input(x.sign() * x.abs().log1p())
@@ -78,7 +83,8 @@ def attention(model, raw, xyz, q, ids, valid, signals):
     offset = (ids // raw.shape[1] - len(LAGS)).float() / model.time_scale
     position = model.position(torch.cat((rel, offset[..., None]), -1))
     logits = model.attention_logits(encode(raw[-1, q]), encode(raw[:-1].flatten(0, 1)[ids]), position)
-    return [model.attention_weights(logits, valid, bias).mean(-1) for bias in signals]
+    weights = [model.attention_weights(logits, valid, bias) for bias in signals]
+    return weights if per_head else [w.mean(-1) for w in weights]
 
 
 def residuals(motion, q, ids):
@@ -122,7 +128,7 @@ def attention_stats(weights, same, keep):
 
 
 def save_cases(cases, method, scene, order, query, frames, xyz, pools, selections, same, signals,
-               weights, valid, change, delta, motion):
+               weights, valid, change, delta, motion, baseline_heads, selected_ids):
     # First qualifying example in scene/order/query order, never the maximum.
     for sign, label in ((1, 'gain'), (-1, 'loss')):
         name = method+'_'+label
@@ -137,15 +143,28 @@ def save_cases(cases, method, scene, order, query, frames, xyz, pools, selection
         mask = good[i]
         h = ids[i, mask]
         errors, power = residuals(motion, [qi], h[None])
+        radial = (motion.current[0, qi] - motion.history[0, h]) / motion.dt[0, h]
         cases[name] = dict(scene=scene, order=order, query=qi, xyz=xyz[-1, qi].tolist(),
             token=str(frames[-1][4][frames[-1][3][qi]]), lag=1, delta_mass=float(delta[i]),
             pool=dict(relative=(xyz[-2, h % len(xyz[-2])] - xyz[-1, qi]).tolist(),
                       id=(h % len(xyz[-2])).tolist(), same=match[i, mask].tolist(),
                       score=score[i, mask].tolist(), consistency=s[i, mask].tolist(),
                       errors=errors[0].tolist(), peak_weights=power[0].tolist(),
+                      radial=radial.tolist(), velocity=motion.speed[0, h].tolist(),
                       original=selections[-1][0][i].tolist(), guided=selections[-1][1][i].tolist()),
             attention=dict(same=same[i].tolist(), consistency=signals[i].tolist(),
+                           original_heads=baseline_heads[i].tolist(),
+                           id=(selected_ids[i] % len(xyz[-2])).tolist(),
                            original=weights[0][i].tolist(), guided=weights[1][i].tolist()))
+
+
+def footprint(box, to_current, origin):
+    """Project the historical GT box base into the current query's local BEV."""
+    x, y, z, dx, dy, _, yaw = box
+    corners = np.array([[-1,-1], [-1,1], [1,1], [1,-1]]) * [dx/2, dy/2]
+    c, s = np.cos(yaw), np.sin(yaw)
+    xy = corners @ np.array([[c, s], [-s, c]]) + [x, y]
+    return (transform(np.c_[xy, np.full(4,z)], to_current) - origin)[:, :2].tolist()
 
 
 def replay_frame(model, method, frames, xyz, raw, times, motion, permutation, query, targets,
@@ -180,13 +199,14 @@ def replay_frame(model, method, frames, xyz, raw, times, motion, permutation, qu
                               for pool, ranks in zip(pools, selections)], dim=1)
         ids, valid, signal, placebo, same = map(take, (0, 1, 3, 4, 5))
         valid &= keep[:, None]
-        weights = attention(model, raw, xyz, query, ids, valid,
-                            [None, motion.attention*signal, motion.attention*placebo])
+        heads = attention(model, raw, xyz, query, ids, valid,
+                          [None, motion.attention*signal, motion.attention*placebo], per_head=True)
+        weights = [w.mean(-1) for w in heads]
         stats, delta = attention_stats(weights, same, valid.any(1))
         rows.append(dict(**attrs, stage=label, lag=0, **stats))
         if not arm:
             save_cases(cases, method, scene, order, query, frames, xyz, pools, selections,
-                       same, signal, weights, valid, change, delta, motion)
+                       same, signal, weights, valid, change, delta, motion, heads[0], ids)
     return rows
 
 
@@ -247,9 +267,10 @@ def run(args):
                 continue
             coverage['scored_frames'] += 1
             times = np.array([data.time(i) for i in orders])
-            inverse = np.linalg.inv(data.pose(order) @ data.ext)
-            xyz = np.stack([transform(f[0], inverse @ (data.pose(i) @ data.ext))
-                            for f, i in zip(frames[:-1], orders)] + [frames[-1][0]])
+            poses = np.stack([data.pose(i) for i in orders])
+            aligned, transforms = align_to_current(np.stack([f[0] for f in frames])[None],
+                                                   poses[None], data.ext)
+            xyz = aligned[0]
             raw = torch.stack([f[1] for f in frames])
             ranges = np.stack([f[2] for f in frames])
             motion = guidance.prepare(raw[None], ranges[None], data.geometry.bins[0],
@@ -259,6 +280,11 @@ def run(args):
             for method, model in models.items():
                 rows += replay_frame(model, method, frames, xyz, raw, times, motion, perm, query,
                                      targets, hist, cases, scene, order)
+            for case in cases.values():
+                if (case['scene'], case['order']) == (scene, order):
+                    box = data.annotation(order-1)[0][targets[-1, case['query']]]
+                    case['footprint'] = footprint(box, transforms[0, -2] @ np.linalg.inv(data.ext),
+                                                  case['xyz'])
             if idx % 20 == 0:
                 print(scene, order, dict(coverage), list(cases), flush=True)
         frame.cache_clear()
@@ -271,7 +297,8 @@ def run(args):
         same=pos[i], other=neg[i]) for (m,lag),(pos,neg,half) in hist.items() for i in range(BINS)])
     report = dict(ann_file=str(args.ann_file), scenes=scenes, coverage=coverage,
         checkpoints=checkpoints, settings=dict(strength=args.strength, sigma=args.sigma, seed=args.seed,
-        period=guidance.period, shift=32, sign=1, limit=args.limit), summary=summary(rows))
+        period=guidance.period, shift=32, sign=1, limit=args.limit), summary=summary(rows),
+        by_scene={s: summary([r for r in rows if r['scene'] == s]) for s in scenes})
     write_json(out/'report.json', report)
     print(dict(coverage), list(cases), out)
 

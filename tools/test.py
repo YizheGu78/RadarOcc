@@ -41,6 +41,7 @@ def parse_args():
     parser.add_argument('checkpoint', help='checkpoint file')
     parser.add_argument('--out', help='output result file in pickle format')
     parser.add_argument('--metrics-json', help='Save dataset.evaluate IoU metrics as JSON')
+    parser.add_argument('--association-json', help='Save single-GPU P0 KNN association diagnostics (JSON and CSV)')
     parser.add_argument(
         '--fuse-conv-bn',
         action='store_true',
@@ -194,6 +195,8 @@ def main():
         distributed = True
         init_dist(args.launcher, **cfg.dist_params)
 
+    if args.association_json and (distributed or samples_per_gpu != 1):
+        raise ValueError('Association diagnostics require single-GPU inference with batch size 1')
     # set random seeds
     if args.seed is not None:
         set_random_seed(args.seed, deterministic=args.deterministic)
@@ -205,7 +208,7 @@ def main():
         samples_per_gpu=samples_per_gpu,
         workers_per_gpu=cfg.data.workers_per_gpu,
         dist=distributed,
-        shuffle=True,
+        shuffle=not args.association_json,
         #nonshuffler_sampler=cfg.data.nonshuffler_sampler,
         # shuffler_sampler=cfg.data.shuffler_sampler,
     )
@@ -240,9 +243,16 @@ def main():
         print('save dir: ', args.show_dir)               
         os.makedirs(args.show_dir, exist_ok=True)
     if not distributed:
+        associations = None
+        if args.association_json:
+            from tools.temporal.knn_associations import AssociationRecorder
+            associations = AssociationRecorder(model.temporal_plugin, dataset)
         model = MMDataParallel(model, device_ids=[0])
         # outputs = single_gpu_test(model, data_loader, args.show, args.show_dir)
-        outputs = custom_single_gpu_test(model, data_loader, args.show, args.show_dir)
+        outputs = custom_single_gpu_test(model, data_loader, args.show, args.show_dir,
+                                         associations=associations)
+        if associations is not None:
+            associations.save(args.association_json, args.checkpoint)
     else:
         model = MMDistributedDataParallel(
             model.cuda(),

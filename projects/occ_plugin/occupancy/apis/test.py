@@ -55,7 +55,8 @@ def custom_single_gpu_test(
         data_loader,
         show=False,
         out_dir=None,
-        show_score_thr=0.3):
+        show_score_thr=0.3,
+        associations=None):
 
     model.eval()
 
@@ -86,6 +87,8 @@ def custom_single_gpu_test(
                 rescale=True,
                 **data
             )
+            if associations is not None:
+                associations.update(data['temporal_indices'])
 
             if show:
                 save_occ(
