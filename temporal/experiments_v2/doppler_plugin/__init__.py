@@ -2,7 +2,7 @@
 from mmdet.datasets import DATASETS
 
 from temporal.experiments_v2.plugin import BoxZTemporalDatasetV2
-from temporal.core.doppler_guidance import build_guidance
+from temporal.core.guidance_factory import build_guidance
 from temporal.core.doppler_box import guided_pairs
 
 

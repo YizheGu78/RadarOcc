@@ -7,7 +7,7 @@ Position is expressed in each frame's ORIGINAL spherical index coordinates.
 import torch
 from torch import nn
 from torch.nn import functional as F
-from ..core.doppler_guidance import build_guidance
+from ..core.guidance_factory import build_guidance
 from ..core.ego_alignment import RadarBinGeometry
 
 
@@ -42,10 +42,11 @@ class UnalignedMemoryTemporal(nn.Module):
                  bins_path='data/K-Radar-official-meta/resources/info_arr.mat'):
         super().__init__()
         self.guidance = build_guidance(doppler_guidance)
+        self.distribution_bins = getattr(self.guidance, 'num_bins', 0)
         if self.guidance:
             if self.guidance.ranking:
                 raise ValueError('Unaligned latent memory supports B only')
-            self.range_bins = RadarBinGeometry.from_file(bins_path).bins[0]
+            self.range_bins = (None if self.distribution_bins else RadarBinGeometry.from_file(bins_path).bins[0])
         if channels != 8:
             raise ValueError('P1 currently requires the 8-channel Doppler descriptor')
         sizes = (embed_dims, num_heads, num_layers, memory_tokens, chunk_size, ffn_ratio)
@@ -79,8 +80,8 @@ class UnalignedMemoryTemporal(nn.Module):
         """Average S over each latent's original compressor attention distribution.
 
         Recompute detached QK in small blocks to keep the original SDPA forward
-        and avoid storing all heads' weights in the training graph. S only
-        depends on current range: at most 175 distinct rows on RadarOcc Small.
+        and avoid storing all heads' weights in the training graph. Reuse
+        scores by range or compress the historical distribution over bins.
         """
         block = self.compressor
         attn = block.attention
@@ -92,6 +93,8 @@ class UnalignedMemoryTemporal(nn.Module):
         weights = torch.cat([
             (torch.einsum('mhd,nhd->hmn', chunk, k) / dim**.5).softmax(-1).mean(0)
             for chunk in q.split(32)], 0)
+        if self.distribution_bins:
+            return motion.memory_distribution(batch, frame, weights)
         ids = torch.arange(len(source), device=source.device) + frame * len(source)
         scores = []
         for r in ranges.split(16):
@@ -138,14 +141,15 @@ class UnalignedMemoryTemporal(nn.Module):
                    + self.time((gaps / self.time_scale)[..., None])[:, :, None])
         motion = (self.guidance.prepare(x, xyz[..., 0], self.range_bins, timestamps, mask)
                   if self.guidance else None)
-        if motion is not None:
+        ranges = None
+        if motion is not None and not self.distribution_bins:
             ranges, range_ids = torch.unique(motion.current, return_inverse=True)
         memories, biases = [], []
         for frame in range(t - 1):
             active = mask[:, frame].nonzero(as_tuple=True)[0]
             memory = encoded.new_zeros(b, self.memory_tokens, encoded.shape[-1])
             if motion is not None:
-                biases.append(encoded.new_zeros(b, len(ranges), self.memory_tokens))
+                biases.append(encoded.new_zeros(b, self.distribution_bins or len(ranges), self.memory_tokens))
             if active.numel():
                 source = encoded[:, frame].index_select(0, active)
                 latent = self.latents.expand(active.numel(), -1, -1)
@@ -169,7 +173,9 @@ class UnalignedMemoryTemporal(nn.Module):
             query0 = encoded[:, -1, start:start + self.chunk_size]
             query = query0
             chunk_bias = None
-            if bias is not None:
+            if self.distribution_bins:
+                chunk_bias = motion.response[:, start:start+self.chunk_size] @ bias
+            elif bias is not None:
                 indices = range_ids[:, start:start+self.chunk_size]
                 chunk_bias = bias.gather(1, indices[..., None].expand(-1, -1, bias.shape[-1]))
             for layer in self.layers:

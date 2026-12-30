@@ -7,7 +7,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
-from ..core.doppler_guidance import build_guidance
+from ..core.guidance_factory import build_guidance
 from ..core.doppler_box import SparseScoreGrid
 
 

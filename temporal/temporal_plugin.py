@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 from .core.ego_alignment import RadarBinGeometry, align_to_current
-from .core.doppler_guidance import build_guidance
+from .core.guidance_factory import build_guidance
 from .debug.temporal_recorder import TemporalRecorder
 from .fusion.local_attention import LocalTemporalAttention
 from .fusion.ra_adta import RangeAwareDeformableTemporalAttention

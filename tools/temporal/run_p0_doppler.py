@@ -23,26 +23,31 @@ MATRIX = {key: (('original',) if key == 'current_only' else
 
 def build_config(model, arm, protocol='full6', strength_a=.5, strength_b=.5, sigma=.5,
                  sign=1, bin_shift=32):
-    from mmcv import Config
     if arm not in MATRIX[model] or protocol not in ('full6', 'subset15'):
         raise ValueError(f'Unsupported experiment {model}/{arm}/{protocol}')
     if not all(math.isfinite(x) and x > 0 for x in (strength_a, strength_b, sigma)):
         raise ValueError('Use positive finite strengths and sigma, select ablations with --arms')
-    config = Config.fromfile(str(ROOT/'temporal/experiments_v2/configs'/f'{BASES[model]}.py'))
     run = protocol
     if (strength_a, strength_b, sigma, sign, bin_shift) != (.5, .5, .5, 1, 32):
         run += f'_a{strength_a}_b{strength_b}_s{sigma}_sign{sign}_shift{bin_shift}'
-    key = f'{model}_{arm}'
-    config.work_dir = f'{WORK}/doppler_p0/{run}/{key}'
-    if protocol == 'full6':
-        config.data.train.ann_file = TRAIN
-        config.data.val.ann_file = config.data.test.ann_file = VAL
-        config.runner.max_epochs = 6
     options = dict(enabled=arm != 'original', use_ranking=arm in ('a', 'ab'),
                    use_attention=arm in ('b', 'ab'), use_circular=True, use_top3_peaks=True,
                    power_weighted=True, lambda_ranking=strength_a, lambda_attention=strength_b,
                    sigma_mps=sigma, doppler_sign=sign, bin_shift=bin_shift,
                    doppler_bins='data/K-Radar-official-meta/resources/arr_doppler.mat')
+    return configure_p0(model, arm, protocol, run, options, 'doppler_p0')
+
+
+def configure_p0(model, arm, protocol, run, options, directory):
+    """Keep the P0 search, fusion and training protocol common to both score definitions."""
+    from mmcv import Config
+    config = Config.fromfile(str(ROOT/'temporal/experiments_v2/configs'/f'{BASES[model]}.py'))
+    key = f'{model}_{arm}'
+    config.work_dir = f'{WORK}/{directory}/{run}/{key}'
+    if protocol == 'full6':
+        config.data.train.ann_file = TRAIN
+        config.data.val.ann_file = config.data.test.ann_file = VAL
+        config.runner.max_epochs = 6
     if model in ('knn', 'learned_knn', 'ra_adta'):
         temporal = config.model.temporal_cfg
         temporal.doppler_guidance = options
@@ -193,7 +198,11 @@ def main():
         return
     configs = [build_config(m, a, args.protocol, args.lambda_a, args.lambda_b, args.sigma,
                             args.sign, args.bin_shift) for m, a in cells]
-    out = Path(RUN_OUT)/'doppler_p0'/configs[0].doppler_experiment.run
+    run_configs(args, configs, 'doppler_p0')
+
+
+def run_configs(args, configs, directory):
+    out = Path(RUN_OUT)/directory/configs[0].doppler_experiment.run
     if args.action == 'collect':
         if not args.dry_run:
             collect(configs, out/'summary.csv')
@@ -222,7 +231,7 @@ def main():
             print('CUDA smoke', config, 'index', args.index, flush=True)
             if not args.dry_run:
                 from tools.temporal.run_geometry_v2 import model_smoke
-                model_smoke(f'doppler_p0/{out.name}/{key}', index=args.index,
+                model_smoke(f'{directory}/{out.name}/{key}', index=args.index,
                             spec=dict(kind='occupancy-training', config=str(config), required=required))
             continue
         if args.action in ('resume', 'val'):
